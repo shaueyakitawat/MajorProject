@@ -1,0 +1,25 @@
+\chapter{Research Publication}
+
+\section{Scholarly Manuscript Overview}
+The quantitative formulations, econometric methodologies, software engineering architecture, and empirical findings developed in this Major Project thesis have been compiled into a scholarly research manuscript prepared for peer-reviewed academic dissemination.
+
+\section{Manuscript Metadata and Details}
+\begin{itemize}
+    \item \textbf{Title of Paper:} A Quantitative Framework for Options Mispricing Detection Using EGARCH Volatility Forecasting, Regime-Aware VRP Inversion, and Automated Execution in the NIFTY 50 Options Market
+    \item \textbf{Authors:} Heet Kothari, Meet Mehta, Shaurya Jain, and Dr. Pramod Bide
+    \item \textbf{Author Affiliation:} Department of Computer Engineering, Sardar Patel Institute of Technology, Andheri (West), Mumbai, Maharashtra 400058, India
+    \item \textbf{Target Academic Venue:} IEEE Transactions on Computational Social Systems / IEEE Access (Special Section on High-Performance Econometric Systems and Financial Engineering)
+    \item \textbf{Alternative Conference Venue:} IEEE International Conference on Computational Intelligence and Financial Engineering (CIFEr 2026)
+    \item \textbf{Current Publication Status:} \textbf{Manuscript Prepared for Submission}
+    \item \textbf{Expected Submission Timeline:} May--June 2026
+\end{itemize}
+
+\section{Abstract of Prepared Research Paper}
+\textit{The following is the verbatim abstract of the research manuscript prepared for scholarly peer review:}
+
+\begin{quote}
+``The Indian equity derivatives market on the National Stock Exchange (NSE) has expanded into the world's highest-volume options venue. However, empirical audits by the Securities and Exchange Board of India (SEBI) reveal that over 93\% of active retail participants incur persistent financial losses, driven by unhedged tail exposure, heavy transaction taxes, and reliance on circular pricing heuristics where market implied volatility is re-inserted into the Black-Scholes-Merton (BSM) formula. This paper presents \textbf{QuantLens}, an autonomous quantitative trading framework that decouples physical econometric volatility forecasting under the real-world measure $\mathbb{P}$ from risk-neutral option pricing under $\mathbb{Q}$. Combining Nelson's asymmetric EGARCH(1,1) model under standardized Student-$t$ innovations with a 4-state Gaussian Hidden Markov Model (HMM) gatekeeper, closed-form BSM valuations with continuous dividend carry, and a dimensionless composite mispricing $M$-Score, QuantLens systematically identifies and trades options dislocations in the NIFTY 50 index options market. 
+
+Evaluated across a 375-session historical walk-forward backtest (July 1, 2024 to December 31, 2025) across 346,156 tradable contracts and 2,003 closed trades, and verified via 60 forward live sessions (910 transactions) under a historically versioned statutory cost engine modeling the Finance (No. 2) Act 2024 tax schedules, QuantLens generated a cumulative net return of $+27.39\%$ (+Rs.~6,84,754.26 on a Rs.~25.0 Lakh base; CAGR $+17.67\%$) after deducting Rs.~1,44,654.84 in statutory taxes and slippage. The framework achieved an annualized Sharpe ratio of $0.814$, a maximum drawdown of $6.44\%$, a profit factor of $1.39$, and an asymmetric payoff ratio of $2.16$. Robustness is confirmed through the Deflated Sharpe Ratio ($\mathrm{DSR} = 0.8503$), Welch's $t$-test ($t = 2.866, p = 0.00419$), Probability of Backtest Overfitting ($\mathrm{PBO} = 8.57\%$), a 1,000-path block bootstrap demonstrating a 0.0\% probability of capital ruin, and a live case study during the June 4, 2024 Indian General Election volatility shock (+3.42\% net day). The framework demonstrates that combining econometric forecasting, latent regime filtering, and realistic transaction cost accounting yields defensible, risk-managed performance in emerging derivatives markets.''
+\end{quote}
+\newpage

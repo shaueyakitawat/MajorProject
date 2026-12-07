@@ -1,0 +1,85 @@
+\documentclass[12pt]{report}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{textcomp}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{longtable}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{subcaption}
+\usepackage{url}
+\usepackage[toc,page]{appendix}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage[a4paper,width=150mm,top=25mm,bottom=25mm]{geometry}
+\usepackage{hyperref}
+
+\DeclareUnicodeCharacter{20B9}{Rs.~}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=black,
+    citecolor=black,
+    urlcolor=blue
+}
+
+\lstset{
+    basicstyle=\ttfamily\footnotesize,
+    breaklines=true,
+    frame=single,
+    backgroundcolor=\color{gray!5},
+    keywordstyle=\color{blue}\bfseries,
+    commentstyle=\color{green!60!black}\itshape,
+    stringstyle=\color{red!70!black}
+}
+
+\bibliographystyle{plain}
+\begin{document}
+
+% Front Matter
+\input{be_title.tex}
+\input{be_certificate1.tex}
+\input{be_certificate2.tex}
+\input{sponsorship_letter.tex}
+\input{students_statement.tex}
+\input{acknowledgments.tex}
+
+\pagenumbering{roman}
+\tableofcontents
+\pagebreak
+\listoffigures
+\pagebreak
+\listoftables
+\pagebreak
+\input{list_abbreviations.tex}
+\input{abstract.tex}
+
+% Main Content
+\pagenumbering{arabic}
+\input{introduction.tex}
+\input{literature_survey.tex}
+\input{design.tex}
+\input{implementation.tex}
+\input{results.tex}
+\input{conclusion.tex}
+\input{future_scope.tex}
+\input{research_publication.tex}
+
+% Appendices
+\begin{appendices}
+\input{appendix_notation.tex}
+\input{appendix_egarch.tex}
+\input{appendix_api.tex}
+\input{appendix_schema.tex}
+\input{appendix_algorithms.tex}
+\input{appendix_testing.tex}
+\input{appendix_usermanual.tex}
+\input{appendix_reproducibility.tex}
+\end{appendices}
+
+% Bibliography
+\input{bibliography.tex}
+
+\end{document}

@@ -1,0 +1,66 @@
+\chapter{Reproducibility Information and Verification Environment}
+\label{app:reproducibility}
+
+This appendix provides precise instructions, random seed configurations, and script execution sequences to replicate all empirical results, tables, and figures reported in this thesis.
+
+\section{Hardware and Execution Environment Specification}
+All backtesting, econometric model estimation, and statistical hypothesis tests were conducted on the following standard reference environment:
+\begin{itemize}
+    \item \textbf{Processor:} Apple M-series / 8-Core ARM64 or x86\_64 2.80 GHz CPU.
+    \item \textbf{System Memory:} 16 GB Unified RAM.
+    \item \textbf{Operating System:} macOS 14.x / Ubuntu 22.04 LTS.
+    \item \textbf{Python Runtime:} Python 3.10.13 with NumPy 1.26.4, SciPy 1.15.3, Pandas 2.1.4, ARCH 8.0.0, and HMMlearn 0.3.3.
+\end{itemize}
+
+\section{Script Execution Pipeline for Result Replication}
+
+\subsection{1. Replicating the 375-Session Walk-Forward Backtest}
+To execute the master backtest across the 346,156 tradable contracts in \texttt{data/nifty\_options\_daily\_tradable.csv} and generate \texttt{outputs/csv\_options\_backtest\_results.json}:
+\begin{lstlisting}[language=bash]
+python scripts/run_csv_options_backtest.py
+\end{lstlisting}
+This outputs trade-by-trade logs to \texttt{outputs/csv\_options\_backtest\_trades.csv} and cumulative portfolio equity to \texttt{outputs/csv\_options\_backtest\_equity\_curve.csv}.
+
+\subsection{2. Replicating the Three Controlled Research Experiments}
+To run Experiment 1 (Model Ablation), Experiment 2 (Friction Sensitivity), and Experiment 3 (Holding Period Optimization):
+\begin{lstlisting}[language=bash]
+python scripts/run_three_research_experiments.py
+\end{lstlisting}
+This generates:
+\begin{itemize}
+    \item \texttt{outputs/experiment1\_model\_ablation.json}
+    \item \texttt{outputs/experiment2\_friction\_sensitivity.json}
+    \item \texttt{outputs/experiment3\_holding\_analysis.json}
+\end{itemize}
+
+\subsection{3. Replicating the Statistical Validation Suite}
+To execute the Deflated Sharpe Ratio calculation, Welch's $t$-test, Kolmogorov-Smirnov test, Hansen's SPA test, Probability of Backtest Overfitting (PBO), and 1,000-path Monte Carlo block bootstrap:
+\begin{lstlisting}[language=bash]
+python scripts/run_statistical_validation.py
+\end{lstlisting}
+This outputs \texttt{outputs/comprehensive\_statistical\_validation.json}.
+
+\subsection{4. Regenerating All Publication Figures}
+To regenerate the exact high-resolution vector and PNG figures embedded in this report:
+\begin{lstlisting}[language=bash]
+python scripts/generate_research_figures.py
+\end{lstlisting}
+This script reads the verified empirical outputs from \texttt{outputs/} and reproduces:
+\begin{itemize}
+    \item \texttt{fig\_pipeline\_architecture.png} (Figure 3.1)
+    \item \texttt{fig\_equity\_curve.png} (Figure 5.1)
+    \item \texttt{fig\_forward\_live\_testing.png} (Figure 5.2)
+    \item \texttt{fig\_vol\_forecast.png} (Figure 5.3)
+    \item \texttt{fig\_regime\_performance.png} (Figure 5.4)
+    \item \texttt{fig\_robustness\_validation.png} (Figure 5.5)
+\end{itemize}
+
+\section{Random Seeds and Determinism}
+To guarantee exact reproducibility across runs, the following random seeds are hardcoded in the testing suite:
+\begin{itemize}
+    \item HMM Baum-Welch Training Seed: \texttt{random\_state = 42}
+    \item Monte Carlo Block Bootstrap Seed: \texttt{numpy.random.seed(42)}
+    \item Forward Live Synthetic Replay Seed: \texttt{numpy.random.seed(42)}
+\end{itemize}
+\newpage
+

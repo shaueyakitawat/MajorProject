@@ -1,0 +1,118 @@
+\chapter{Literature Survey}
+
+\section{Overview}
+The quantitative pricing, econometric forecasting, and systematic trading of financial derivatives represent an intersection of financial mathematics, stochastic calculus, time-series econometrics, and computational market microstructure. This chapter presents a rigorous review of classical option valuation theory, conditional heteroskedasticity models, asymmetric volatility dynamics, latent Markov regime switching, the Variance Risk Premium, and high-frequency execution frictions, culminating in a comparative analysis that identifies the research gap addressed by QuantLens.
+
+\section{Option Pricing Theory and Volatility Smiles}
+The theoretical foundation of continuous-time derivative pricing was established by \textbf{Black and Scholes (1973)} \cite{b_black_scholes} and \textbf{Merton (1973)} \cite{b_merton}. Under the assumption that the underlying stock price follows a Geometric Brownian Motion (GBM) with constant drift $\mu$ and constant instantaneous volatility $\sigma$:
+\begin{equation}
+dS_t = \mu S_t dt + \sigma S_t dW_t
+\end{equation}
+they derived the famous partial differential equation governing any derivative security whose payoff depends exclusively on $S$ and time $t$:
+\begin{equation}
+\frac{\partial C}{\partial t} + (r - q) S \frac{\partial C}{\partial S} + \frac{1}{2}\sigma^2 S^2 \frac{\partial^2 C}{\partial S^2} - rC = 0
+\end{equation}
+where $r$ is the continuously compounded risk-free interest rate and $q$ represents the continuous dividend yield. Under boundary conditions for European calls, this yields closed-form analytical formulas.
+
+Despite its mathematical elegance, the BSM model's foundational assumption---that volatility $\sigma$ is constant across all strikes and tenors---was decisively refuted in the wake of the October 1987 financial crash. When market prices are inverted through the BSM formula, the resulting Implied Volatility ($\sigma_{\mathrm{IV}}$) forms a distinct convex curve with respect to strike prices, universally termed the \textit{volatility smile} or \textit{volatility skew}. This phenomenon reveals that market-implied risk-neutral distributions exhibit much fatter tails and greater negative skewness than a log-normal distribution.
+
+To capture non-constant volatility, \textbf{Heston (1993)} \cite{b_heston} introduced a stochastic volatility model where variance follows a mean-reverting square-root Cox-Ingersoll-Ross (CIR) process:
+\begin{align}
+dS_t &= \mu S_t dt + \sqrt{v_t} S_t dW_{1, t} \\
+dv_t &= \kappa(\theta - v_t) dt + \xi \sqrt{v_t} dW_{2, t}
+\end{align}
+with correlation $\mathrm{Corr}(dW_1, dW_2) = \rho$. Concurrently, \textbf{Merton (1976)} \cite{b_merton_jump} and \textbf{Bates (1996)} \cite{b_bates} formulated jump-diffusion models that augment continuous diffusion with discrete Poisson-driven jumps. \textbf{Bakshi, Cao, and Chen (1997)} \cite{b_bakshi} conducted an extensive empirical comparison across alternative pricing formulations, concluding that while stochastic volatility and jumps significantly improve cross-sectional pricing fits, models calibrated purely to current market option prices remain prone to temporal overfitting and fail to predict future volatility out-of-sample.
+
+\section{ARCH and GARCH Volatility Models}
+Parallel to continuous-time pricing theory, discrete-time econometrics focused on forecasting conditional variance directly from historical time series. \textbf{Engle (1982)} \cite{b_engle} introduced the Autoregressive Conditional Heteroskedasticity (ARCH) model, establishing that asset returns exhibit time-varying conditional variance that depends on prior squared innovations:
+\begin{equation}
+r_t = \mu + \epsilon_t, \quad \epsilon_t = \sigma_t z_t, \quad z_t \overset{\text{i.i.d.}}{\sim} \mathcal{N}(0, 1)
+\end{equation}
+\begin{equation}
+\sigma_t^2 = \omega + \sum_{i=1}^q \alpha_i \epsilon_{t-i}^2
+\end{equation}
+
+To eliminate the need for large lag lengths $q$ in high-persistence series, \textbf{Bollerslev (1986)} \cite{b_bollerslev} formulated the Generalized ARCH (GARCH($p, q$)) model, adding autoregressive lagged conditional variance terms:
+\begin{equation}
+\sigma_t^2 = \omega + \sum_{i=1}^q \alpha_i \epsilon_{t-i}^2 + \sum_{j=1}^p \beta_j \sigma_{t-j}^2
+\end{equation}
+In the parsimonious GARCH(1,1) specification, wide-sense stationarity requires $\alpha_1 + \beta_1 < 1$, and non-negativity of conditional variance necessitates $\omega > 0, \alpha_1 \ge 0, \beta_1 \ge 0$. \textbf{Cont (2001)} \cite{b_cont} categorized volatility clustering, heavy tails, and slow decay of autocorrelation in absolute returns as universal stylized facts of financial asset returns.
+
+\section{Asymmetric Volatility Models and Heavy Tails}
+A structural flaw of standard GARCH(1,1) is its symmetry: positive and negative return shocks of identical magnitude exert the exact same impact on future variance ($\epsilon_t^2$). However, as first identified by \textbf{Black (1976)} \cite{b_black_leverage} and substantiated by \textbf{Christie (1982)}, equity indices display a pronounced \textit{leverage effect}: negative return shocks generate substantially higher volatility spikes than positive shocks of equal size.
+
+To resolve this without imposing artificial parameter non-negativity constraints, \textbf{Nelson (1991)} \cite{b_nelson} formulated the Exponential GARCH (EGARCH) model:
+\begin{equation}
+\ln(\sigma_t^2) = \omega + \sum_{j=1}^p \beta_j \ln(\sigma_{t-j}^2) + \sum_{i=1}^q \alpha_i \left( \left|\frac{\epsilon_{t-i}}{\sigma_{t-i}}\right| - \mathbb{E}\left|\frac{\epsilon_{t-i}}{\sigma_{t-i}}\right| \right) + \sum_{k=1}^r \gamma_k \frac{\epsilon_{t-k}}{\sigma_{t-k}}
+\end{equation}
+Operating on log-variance guarantees $\sigma_t^2 > 0$ for all real-valued parameters. The parameter $\gamma$ explicitly measures asymmetry: when $\gamma < 0$, negative return innovations ($\epsilon < 0$) increase log-variance by $(\alpha - \gamma)$, whereas positive innovations ($\epsilon > 0$) only increase log-variance by $(\alpha + \gamma)$. Concurrently, \textbf{Glosten, Jagannathan, and Runkle (1993)} \cite{b_gjr} introduced the GJR-GARCH threshold model, which adds an indicator dummy variable for negative shocks.
+
+Furthermore, \textbf{Bollerslev (1987)} \cite{b_bollerslev_t} established that financial asset returns retain excess kurtosis even after conditioning on time-varying volatility. By replacing Gaussian innovations with standardized Student-$t$ innovations with $\nu > 2$ degrees of freedom, conditional distributions account for extreme tail events, preventing underestimation of large price dislocations.
+
+\section{Regime-Switching Models in Quantitative Finance}
+Single-regime econometric models assume that parameters remain constant across macroeconomic cycles. To capture structural shifts between tranquil and crisis regimes, \textbf{Hamilton (1989)} \cite{b_hamilton} pioneered the Markov-Switching Autoregressive framework.
+
+In a Hidden Markov Model (HMM), the true economic regime $S_t \in \{1, \dots, K\}$ is unobservable and evolves according to a first-order Markov chain with transition probability matrix $\mathbf{P}$:
+\begin{equation}
+P_{ij} = \mathbb{P}(S_t = j \mid S_{t-1} = i), \quad \sum_{j=1}^K P_{ij} = 1
+\end{equation}
+
+\textbf{Ang and Bekaert (2002)} \cite{b_ang_bekaert} proved that regime-switching models capture international equity correlation breakdowns during bear markets. \textbf{Guidolin and Timmermann (2007)} \cite{b_guidolin} demonstrated that multi-state Markov models identify distinct asset allocation regimes characterized by fundamentally divergent Sharpe ratios and skewness profiles. In QuantLens, a 4-state Gaussian HMM serves as an automated operational gatekeeper, protecting capital during high-volatility regimes.
+
+\section{The Variance Risk Premium (VRP)}
+The discrepancy between option-implied volatility under the risk-neutral measure $\mathbb{Q}$ and realized physical volatility under the physical measure $\mathbb{P}$ is formalized as the Variance Risk Premium. \textbf{Carr and Wu (2009)} \cite{b_carr_wu} conducted a seminal empirical investigation across equity indices, proving that synthetic variance swap rates systematically exceed physical realized variance:
+\begin{equation}
+\mathrm{VRP}_{t, T} = \mathbb{E}^{\mathbb{Q}}\left[ \mathrm{Var}_{t, T} \right] - \mathbb{E}^{\mathbb{P}}\left[ \mathrm{Var}_{t, T} \right] > 0
+\end{equation}
+This positive premium compensates option sellers for bearing unhedgeable jump and tail risks. \textbf{Bollerslev, Tauchen, and Zhou (2009)} \cite{b_bollerslev_vrp} showed that the magnitude of the VRP acts as a powerful macroeconomic predictor of future equity returns. QuantLens exploits this structural dynamic by selling contracts when VRP is excessively high and buying protective gamma when VRP compresses or inverts.
+
+\section{Market Microstructure and Regulatory Frictions}
+Theoretical trading models often fail in production due to execution frictions. \textbf{Almgren and Chriss (2000)} \cite{b_almgren_chriss} formulated the optimal execution problem, balancing volatility risk against permanent and temporary market impact. \textbf{Hasbrouck (2007)} \cite{b_hasbrouck} demonstrated that bid-ask spread crossing and latency slippage represent major drags on high-turnover algorithmic strategies.
+
+In India, statutory transaction costs represent a crucial determinant of strategy viability. Under SEBI regulations and the Finance (No. 2) Act 2024, derivatives participants face:
+\begin{itemize}
+    \item \textbf{Securities Transaction Tax (STT):} Increased from 0.0625\% to 0.100\% on option sale turnover effective October 1, 2024.
+    \item \textbf{Exchange Turnover Fees:} Charged by the NSE at 0.053\% (legacy) and 0.035\% (revised).
+    \item \textbf{Goods and Services Tax (GST):} 18\% levied on brokerage, exchange charges, and SEBI fees.
+    \item \textbf{SEBI Regulatory Fees \& Stamp Duty:} 0.0001\% SEBI fee and 0.003\% state stamp duty on buy orders.
+\end{itemize}
+An institutional options backtesting framework must explicitly model these versioned statutory levies to ensure reported profitability is reproducible in live markets.
+
+\section{Comparative Literature Matrix}
+Table~\ref{tab:lit_comparison} contrasts existing methodologies against the integrated QuantLens framework across six critical dimensions.
+
+\begin{table}[h]
+\centering
+\scriptsize
+\caption{Comprehensive Comparative Literature Matrix}
+\label{tab:lit_comparison}
+\begin{tabular}{p{2.6cm} p{1.6cm} p{2.2cm} p{2.4cm} p{2.4cm} p{2.4cm}}
+\toprule
+\textbf{Research / Authors} & \textbf{Year} & \textbf{Methodology} & \textbf{Key Contribution} & \textbf{Limitation} & \textbf{Relevance to QuantLens} \\
+\midrule
+Black \& Scholes \cite{b_black_scholes}, Merton \cite{b_merton} & 1973 & Continuous-time geometric Brownian motion & Closed-form analytical European option valuation formula & Assumes constant volatility and Gaussian returns; trapped in circularity & Provides the core analytical valuation and Greek equations \\
+Engle \cite{b_engle}, Bollerslev \cite{b_bollerslev} & 1982, 1986 & Autoregressive conditional heteroskedasticity & Modeled time-varying volatility clustering in asset returns & Symmetric impact ($\epsilon^2$); ignores the leverage effect & Serves as baseline conditional volatility benchmark \\
+Nelson \cite{b_nelson} & 1991 & Exponential GARCH with standardized shocks & Log-variance formulation; models asymmetric leverage ($\gamma < 0$) & Single-regime framework; does not price derivatives directly & Adopted as the core physical volatility forecasting engine \\
+Bollerslev \cite{b_bollerslev_t} & 1987 & GARCH with Student-$t$ distributed errors & Captures excess kurtosis and leptokurtic return fat tails & Symmetric formulation; sensitive to degrees of freedom $\nu$ & Integrated into EGARCH to model fat-tailed market shocks \\
+Hamilton \cite{b_hamilton}, Ang \& Bekaert \cite{b_ang_bekaert} & 1989, 2002 & Markov-switching autoregression & Identified discrete latent regimes across economic cycles & High parameter estimation overhead; state lag in high frequency & Formulates the 4-state HMM risk gatekeeper \\
+Carr \& Wu \cite{b_carr_wu}, Bollerslev et al. \cite{b_bollerslev_vrp} & 2009 & Synthetic variance swaps vs realized variance & Proved structural positivity of Variance Risk Premium (VRP) & Explanatory macro analysis; no automated execution engine & Provides theoretical rationale for relative mispricing detection \\
+Almgren \& Chriss \cite{b_almgren_chriss}, Hasbrouck \cite{b_hasbrouck} & 2000, 2007 & Optimal trade execution under market impact & Quantified bid-ask spread drag and slippage in execution & Focuses on equity cash markets; omits option multi-leg taxes & Guides the half-spread slippage and execution fill modeling \\
+SEBI Study Report \cite{b_sebi} & 2023 & Empirical audit of Indian retail derivatives traders & Documented that 93\% of retail participants suffer net losses & Descriptive statistical audit without algorithmic solution & Provides empirical motivation for statutory cost modeling \\
+\textbf{QuantLens (Proposed Framework)} & \textbf{2026} & \textbf{EGARCH(1,1)-$t$ + 4-State HMM + Brent BSM + Versioned Taxes} & \textbf{Decouples $\sigma_{\mathrm{forecast}}$ from $\sigma_{\mathrm{IV}}$; unifies VRP, regime gatekeeping, and versioned taxes} & \textbf{Evaluated on index options; subject to retail broker API latencies} & \textbf{Provides complete production-tested algorithmic framework} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Research Gap and Integration Problem}
+As substantiated in Table~\ref{tab:lit_comparison}, prior literature treats volatility forecasting, numerical option valuation, regime identification, and transaction cost modeling as isolated, disconnected disciplines:
+\begin{enumerate}
+    \item Econometricians estimate EGARCH and HMM models on equity spot prices without connecting forecasts to real-time option chain Greeks and execution desks.
+    \item Derivatives practitioners calibrate BSM and stochastic volatility models to cross-sectional option prices without independent econometric forecasting, falling into the circularity trap.
+    \item Academic backtesters report gross hypothetical returns while ignoring the severe tax drag of Indian derivatives statutory structures.
+\end{enumerate}
+
+QuantLens bridges this divide by developing an end-to-end quantitative framework that mathematically decouples physical forecasting from risk-neutral pricing, conditions execution on latent Markov states, and enforces actual Indian regulatory transaction friction down to the exact paisa.
+
+\section{Conclusion}
+The literature confirms that equity options markets exhibit time-varying volatility, asymmetric leverage effects, fat-tailed returns, and positive Variance Risk Premia. By integrating Nelson's EGARCH(1,1) under Student-$t$ innovations with a 4-state Gaussian HMM and a historically versioned Indian derivatives cost engine, QuantLens establishes a sound theoretical foundation for systematic options mispricing detection.
+\newpage

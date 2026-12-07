@@ -1,0 +1,390 @@
+\chapter{System Design and Mathematical Methodology}
+
+\section{Overall System Architecture}
+QuantLens is designed as an end-to-end, high-throughput quantitative trading and risk management engine for equity options on the NIFTY 50 index. The core design principle is the strict decoupling of physical econometric volatility forecasting from option market implied pricing.
+
+Figure~\ref{fig:pipeline_arch} illustrates the sequential and closed-loop dataflow across the eight functional stages of the QuantLens pipeline.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\textwidth]{fig_pipeline_architecture.png}
+\caption{End-to-End 8-Stage QuantLens Quantitative Pipeline Architecture}
+\label{fig:pipeline_arch}
+\end{figure}
+
+Table~\ref{tab:stage_mapping} provides an architectural mapping of each stage, defining inputs, computational processing, outputs, and corresponding software modules.
+
+\begin{table}[h]
+\centering
+\small
+\caption{QuantLens 8-Stage Architecture: Functional and Implementation Mapping}
+\label{tab:stage_mapping}
+\begin{tabular}{cllll}
+\toprule
+\textbf{Stage} & \textbf{Input Data} & \textbf{Computational Processing} & \textbf{Output Artifact} & \textbf{Implementation Module} \\
+\midrule
+1 & Raw spot prices $\{P_t\}$ & Continuously compounded log return; ADF test & Stationary series $\{r_t\}$ & \texttt{timeframe\_adapter.py} \\
+2 & Return series $\{r_t\}$ & Nelson's EGARCH(1,1) with Student-$t$ errors & Term forecast $\hat{\sigma}_{t+h}$ & \texttt{volatility\_service.py} \\
+3 & Returns \& volatility & 4-State Gaussian HMM Baum-Welch inference & Regime $S_t \in \{0, 1, 2, 3\}$ & \texttt{regime\_service.py} \\
+4 & Option chain quotes & Closed-form BSM ($q=1.25\%$) \& Brent solver & Exact Greeks \& $\sigma_{\mathrm{IV}}$ & \texttt{pricing\_service.py} \\
+5 & $\hat{\sigma}_{t+h}$, $\sigma_{\mathrm{IV}}$, Greeks & VRP calculation \& dimensionless normalization & Composite $M$-Score & \texttt{mispricing\_service.py} \\
+6 & $M$-Scores \& Positions & $|\Delta_{\mathrm{net}}| \le 50$, OI floor, spread filter, regime gate & Approved Order Candidates & \texttt{risk\_service.py} \\
+7 & Approved Orders & Next-day open fill; versioned Indian cost engine & Executed Trades \& Fees & \texttt{cost\_engine.py} \\
+8 & Executed Trades & Walk-forward P\&L; DSR; Monte Carlo & Telemetry \& Reports & \texttt{csv\_options\_backtest\_engine.py} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Stage 1: Data Preprocessing and Logarithmic Returns}
+Financial asset price series $\{P_t\}_{t=0}^T$ are non-stationary, exhibiting stochastic drift and variance non-constancy. To satisfy the covariance stationarity requirements of autoregressive econometric modeling, spot prices are transformed into continuously compounded logarithmic returns:
+\begin{equation}
+r_t = \ln\left(\frac{P_t}{P_{t-1}}\right) = \ln(P_t) - \ln(P_{t-1})
+\end{equation}
+
+Covariance stationarity is verified using the Augmented Dickey-Fuller (ADF) test, which estimates the autoregressive regression:
+\begin{equation}
+\Delta r_t = \alpha + \beta t + \gamma r_{t-1} + \sum_{i=1}^p \delta_i \Delta r_{t-i} + \varepsilon_t
+\end{equation}
+where $\Delta$ is the first-difference operator ($\Delta r_t = r_t - r_{t-1}$), $\alpha$ is a drift constant, $t$ is a deterministic time trend, and $p$ represents the lag order chosen via the Akaike Information Criterion (AIC).
+
+The null hypothesis of a unit root ($H_0: \gamma = 0$) states that the return series is non-stationary. For the NIFTY 50 return series across the 375-session evaluation period, the estimated test statistic is $t = -19.42$ with a $p$-value $p < 10^{-5}$, decisively rejecting the null hypothesis at the $1\%$ significance level and establishing strict covariance stationarity ($\mathbb{E}[r_t] = \mu < \infty$, $\mathrm{Var}(r_t) = \sigma^2 < \infty$).
+
+\section{Stage 2: Nelson's Asymmetric EGARCH(1,1) Volatility Forecaster}
+Standard symmetric GARCH models fail to capture the asymmetric leverage effect ($\gamma < 0$) and require artificial non-negativity parameter constraints. QuantLens implements Nelson's Exponential GARCH (EGARCH(1,1)) model with standardized Student-$t$ distributed innovations.
+
+\subsection{Mathematical Formulation}
+The return process is decomposed into a conditional mean and a conditionally heteroskedastic innovation:
+\begin{equation}
+r_t = \mu + \epsilon_t, \quad \epsilon_t = \sigma_t z_t, \quad z_t \overset{\text{i.i.d.}}{\sim} \mathcal{D}_{\nu}(0, 1)
+\end{equation}
+where $\sigma_t$ is the conditional standard deviation and $z_t$ is a standardized Student-$t$ innovation with $\nu > 2$ degrees of freedom.
+
+The conditional log-variance evolves according to:
+\begin{equation}
+\ln(\sigma_t^2) = \omega + \beta \ln(\sigma_{t-1}^2) + \alpha \left( \left| z_{t-1} \right| - \mathbb{E}\left[\left| z_{t-1} \right|\right] \right) + \gamma z_{t-1}
+\end{equation}
+where:
+\begin{itemize}
+    \item $\omega$ is the long-term baseline constant.
+    \item $\beta$ is the persistence parameter. Covariance stationarity requires $|\beta| < 1$.
+    \item $\alpha$ represents the symmetric magnitude effect of shocks.
+    \item $\gamma$ quantifies the asymmetric leverage effect. When $\gamma < 0$, negative shocks ($z_{t-1} < 0$) increase log-variance by $(\alpha - \gamma)|z_{t-1}|$, whereas positive shocks ($z_{t-1} > 0$) increase log-variance by only $(\alpha + \gamma)|z_{t-1}|$.
+\end{itemize}
+
+Because the model operates directly on $\ln(\sigma_t^2)$, the conditional variance $\sigma_t^2 = \exp(\ln(\sigma_t^2))$ is guaranteed to be strictly positive for any real-valued parameter vector $\boldsymbol{\theta} = (\mu, \omega, \alpha, \beta, \gamma, \nu)^T$.
+
+\subsection{Expected Absolute Innovation under Student-\texorpdfstring{$t$}{t} Density}
+Under standardized Student-$t$ innovations with probability density:
+\begin{equation}
+f(z \mid \nu) = \frac{\Gamma\left(\frac{\nu+1}{2}\right)}{\sqrt{\pi(\nu-2)}\,\Gamma\left(\frac{\nu}{2}\right)} \left( 1 + \frac{z^2}{\nu-2} \right)^{-\frac{\nu+1}{2}}
+\end{equation}
+the mathematical expectation $\mathbb{E}[|z|]$ is derived analytically as:
+\begin{equation}
+\mathbb{E}\left[\left| z \right|\right] = \int_{-\infty}^{\infty} |z| f(z \mid \nu) dz = 2 \int_{0}^{\infty} z f(z \mid \nu) dz = \frac{2\sqrt{\nu - 2}\,\Gamma\left(\frac{\nu+1}{2}\right)}{(\nu - 1)\sqrt{\pi}\,\Gamma\left(\frac{\nu}{2}\right)}
+\end{equation}
+For Gaussian innovations ($\nu \to \infty$), this converges to the standard normal result $\mathbb{E}[|z|] = \sqrt{2/\pi} \approx 0.7979$.
+
+\subsection{Maximum Likelihood Estimation (MLE)}
+Model parameters are estimated by maximizing the conditional log-likelihood across $T$ observations:
+\begin{align}
+\ln L(\boldsymbol{\theta}) &= T \ln \left[ \frac{\Gamma\left(\frac{\nu+1}{2}\right)}{\sqrt{\pi(\nu-2)}\,\Gamma\left(\frac{\nu}{2}\right)} \right] - \frac{1}{2}\sum_{t=1}^T \ln(\sigma_t^2) \nonumber \\
+&\quad - \frac{\nu+1}{2}\sum_{t=1}^T \ln \left[ 1 + \frac{(r_t - \mu)^2}{(\nu - 2)\sigma_t^2} \right]
+\end{align}
+Optimization is performed via the Quasi-Newton BFGS algorithm with analytical gradients.
+
+\subsection{Multi-Horizon Forward Volatility Term Structure}
+To project volatility over an option contract's remaining tenor of $h$ trading days ($\tau = h / 252$), forward conditional variance forecasts are generated recursively:
+\begin{equation}
+\mathbb{E}_t\left[\ln(\sigma_{t+k}^2)\right] = \omega \sum_{i=0}^{k-1} \beta^i + \beta^k \ln(\sigma_t^2)
+\end{equation}
+The cumulative annualized forward volatility forecast is given by:
+\begin{equation}
+\sigma_{\mathrm{forecast}}(\tau) = \sqrt{\frac{252}{h} \sum_{k=1}^h \exp\left( \mathbb{E}_t\left[\ln(\sigma_{t+k}^2)\right] + \frac{1}{2}\mathrm{Var}_t\left(\ln(\sigma_{t+k}^2)\right) \right)}
+\end{equation}
+
+\subsection{Worked Numerical Example}
+Consider estimated NIFTY 50 parameters: $\omega = -0.32$, $\beta = 0.965$, $\alpha = 0.14$, $\gamma = -0.114$, $\nu = 6.4$. Suppose current daily volatility $\sigma_t = 0.010$ ($15.87\%$ annualized), and a severe negative return shock occurs ($z_t = -2.5$):
+\begin{align}
+\ln(\sigma_t^2) &= \ln(0.0001) = -9.2103 \\
+\mathbb{E}[|z|] &= \frac{2\sqrt{4.4}\,\Gamma(3.7)}{5.4 \sqrt{\pi}\,\Gamma(3.2)} = 0.8241 \\
+\text{Magnitude term} &= 0.14 \times (|{-2.5}| - 0.8241) = 0.14 \times 1.6759 = +0.2346 \\
+\text{Leverage term} &= -0.114 \times (-2.5) = +0.2850 \\
+\ln(\sigma_{t+1}^2) &= -0.32 + 0.965(-9.2103) + 0.2346 + 0.2850 = -8.6883 \\
+\sigma_{t+1} &= \sqrt{\exp(-8.6883)} = 0.0130 \implies 20.64\% \text{ annualized}
+\end{align}
+The negative shock amplified annualized volatility from $15.87\%$ to $20.64\%$, with the leverage effect ($\gamma < 0$) contributing more than half of the total increase.
+
+\section{Stage 3: Black-Scholes-Merton Valuation with Dividend Yield and Greeks}
+
+\subsection{Closed-Form Valuation with Continuous Dividend Yield}
+For equity index options on the NIFTY 50, underlying dividends paid by constituent firms create a continuous dividend yield $q \approx 1.25\%$ ($0.0125$). Incorporating dividend carry into Merton's formulation gives the closed-form solutions:
+\begin{align}
+C(S, K, T, r, q, \sigma) &= S e^{-qT} \Phi(d_1) - K e^{-rT} \Phi(d_2) \\
+P(S, K, T, r, q, \sigma) &= K e^{-rT} \Phi(-d_2) - S e^{-qT} \Phi(-d_1)
+\end{align}
+where $\Phi(\cdot)$ is the standard normal cumulative distribution function (CDF), and:
+\begin{equation}
+d_1 = \frac{\ln(S/K) + \left(r - q + \frac{\sigma^2}{2}\right)T}{\sigma \sqrt{T}}, \quad d_2 = d_1 - \sigma\sqrt{T}
+\end{equation}
+
+\subsection{Analytical Option Greeks}
+The first- and second-order risk sensitivities (Greeks) are derived as:
+\begin{align}
+\Delta_{\mathrm{call}} &= \frac{\partial C}{\partial S} = e^{-qT} \Phi(d_1), \quad \Delta_{\mathrm{put}} = \frac{\partial P}{\partial S} = e^{-qT} (\Phi(d_1) - 1) \\
+\Gamma &= \frac{\partial^2 C}{\partial S^2} = \frac{e^{-qT}\phi(d_1)}{S \sigma \sqrt{T}} \\
+\mathcal{V} &= \frac{\partial C}{\partial \sigma} = \frac{S e^{-qT} \sqrt{T}\phi(d_1)}{100.0} \quad (\text{Rs.~ per 1\% IV shift}) \\
+\Theta_{\mathrm{call}} &= \frac{1}{365}\left( -\frac{S e^{-qT} \phi(d_1)\sigma}{2\sqrt{T}} - r K e^{-rT}\Phi(d_2) + q S e^{-qT}\Phi(d_1) \right) \\
+\Theta_{\mathrm{put}} &= \frac{1}{365}\left( -\frac{S e^{-qT} \phi(d_1)\sigma}{2\sqrt{T}} + r K e^{-rT}\Phi(-d_2) - q S e^{-qT}\Phi(-d_1) \right) \\
+\rho_{\mathrm{call}} &= \frac{K T e^{-rT}\Phi(d_2)}{100.0}, \quad \rho_{\mathrm{put}} = -\frac{K T e^{-rT}\Phi(-d_2)}{100.0}
+\end{align}
+where $\phi(x) = \frac{1}{\sqrt{2\pi}}e^{-x^2/2}$ is the standard normal probability density function.
+
+Table~\ref{tab:greeks_interpretation} summarizes the trading interpretation of each Greek.
+
+\begin{table}[h]
+\centering
+\caption{Practical Interpretation of Analytical Option Greeks}
+\label{tab:greeks_interpretation}
+\begin{tabular}{llll}
+\toprule
+\textbf{Greek} & \textbf{Mathematical Definition} & \textbf{Long Position} & \textbf{Short Position} \\
+\midrule
+Delta ($\Delta$) & First derivative w.r.t. spot $S$ & Directional exposure ($\Delta > 0$ Call, $\Delta < 0$ Put) & Inverted directional exposure \\
+Gamma ($\Gamma$) & Second derivative w.r.t. spot $S$ & Positive convexity; gains accelerate & Negative convexity; risk accelerates \\
+Theta ($\Theta$) & Decay rate w.r.t. calendar time $t$ & Time decay drag ($\Theta < 0$, loss per day) & Time decay income ($\Theta > 0$, gain per day) \\
+Vega ($\mathcal{V}$) & Sensitivity w.r.t. volatility $\sigma$ & Profits from rising IV ($\mathcal{V} > 0$) & Profits from falling IV ($\mathcal{V} < 0$) \\
+Rho ($\rho$) & Sensitivity w.r.t. interest rate $r$ & Minor positive for Call, negative for Put & Inverted interest rate exposure \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Stage 4: Numerical Brent Root-Finding for Implied Volatility}
+Because the BSM pricing function cannot be inverted analytically for $\sigma$, Implied Volatility ($\sigma_{\mathrm{IV}}$) is recovered by solving the objective root-finding problem:
+\begin{equation}
+g(\sigma) = f_{\mathrm{BSM}}(S, K, T, r, q, \sigma) - P_{\mathrm{market}} = 0
+\end{equation}
+
+\subsection{Analytical Arbitrage Boundary Clamping}
+Prior to root solving, observed market quotes are validated against no-arbitrage boundary conditions:
+\begin{align}
+\text{Call Lower Bound:} \quad C &\ge \max\left(0, S e^{-qT} - K e^{-rT}\right) \\
+\text{Call Upper Bound:} \quad C &\le S e^{-qT} \\
+\text{Put Lower Bound:} \quad P &\ge \max\left(0, K e^{-rT} - S e^{-qT}\right) \\
+\text{Put Upper Bound:} \quad P &\le K e^{-rT}
+\end{align}
+If an observed market price falls below intrinsic value ($P_{\mathrm{market}} \le \text{Lower Bound} + 10^{-4}$), $\sigma_{\mathrm{IV}}$ is clamped to the minimum floor $\sigma_{\min} = 0.001$ ($0.1\%$). If price exceeds the theoretical ceiling, $\sigma_{\mathrm{IV}}$ is clamped to $\sigma_{\max} = 3.00$ ($300\%$).
+
+\subsection{Brent's Method Formulation}
+For valid interior quotes, QuantLens employs Brent's algorithm \cite{b_brent} within the search bracket $[\sigma_{\min}, \sigma_{\max}] = [0.0001, 4.0000]$. Brent's method combines root bisection, linear secant interpolation, and inverse quadratic interpolation:
+\begin{equation}
+\sigma_{n+1} = \frac{\sigma_{n-1} g(\sigma_n) g(\sigma_{n-2})}{(g(\sigma_{n-1}) - g(\sigma_n))(g(\sigma_{n-1}) - g(\sigma_{n-2}))} + \frac{\sigma_n g(\sigma_{n-1}) g(\sigma_{n-2})}{(g(\sigma_n) - g(\sigma_{n-1}))(g(\sigma_n) - g(\sigma_{n-2}))} + \frac{\sigma_{n-2} g(\sigma_{n-1}) g(\sigma_n)}{(g(\sigma_{n-2}) - g(\sigma_{n-1}))(g(\sigma_{n-2}) - g(\sigma_n))}
+\end{equation}
+Convergence is enforced with absolute tolerance $\varepsilon = 10^{-5}$ and a maximum limit of 100 iterations. Unlike Newton-Raphson, which diverges when deep OTM Vega approaches zero ($\mathcal{V} \to 0$), Brent's method guarantees superlinear convergence without division-by-zero failures.
+
+\section{Stage 5: 4-State Gaussian Hidden Markov Model Gatekeeper}
+To adapt dynamically to shifting macroeconomic conditions, QuantLens calibrates a 4-state Gaussian Hidden Markov Model (HMM) acting as an operational risk gatekeeper.
+
+\subsection{State Space and Transition Dynamics}
+Let $S_t \in \{0, 1, 2, 3\}$ denote the unobserved market regime:
+\begin{itemize}
+    \item \textbf{State 0 (\texttt{LOW\_VOL}):} Low volatility mean-reverting environment ($\sigma_{\mathrm{annual}} < 12\%$). Tight credit spreads, high theta capture.
+    \item \textbf{State 1 (\texttt{NORMAL\_VOL}):} Benchmark market regime ($12\% \le \sigma_{\mathrm{annual}} < 18\%$). Stable trends, robust mispricing signals.
+    \item \textbf{State 2 (\texttt{HIGH\_VOL}):} Elevated volatility expansion ($18\% \le \sigma_{\mathrm{annual}} < 25\%$). Widening spreads, long volatility opportunities.
+    \item \textbf{State 3 (\texttt{EXTREME\_VOL}):} Crisis tail-shock regime ($\sigma_{\mathrm{annual}} \ge 25\%$). Severe kurtosis. Mandatory halt on short premium; long gamma hedging only.
+\end{itemize}
+
+The regime transitions follow a first-order Markov chain with transition probability matrix $\mathbf{P} \in \mathbb{R}^{4 \times 4}$:
+\begin{equation}
+P_{ij} = \mathbb{P}(S_t = j \mid S_{t-1} = i), \quad \sum_{j=0}^3 P_{ij} = 1
+\end{equation}
+
+\subsection{Emission Distribution and Forward Filtering}
+Conditional on state $k$, observation feature vectors $\mathbf{x}_t = [r_t, \sigma_{\mathrm{EGARCH}, t}]^T$ follow a multivariate Gaussian distribution:
+\begin{equation}
+p(\mathbf{x}_t \mid S_t = k) = \frac{1}{2\pi |\boldsymbol{\Sigma}_k|^{1/2}} \exp\left( -\frac{1}{2}(\mathbf{x}_t - \boldsymbol{\mu}_k)^T \boldsymbol{\Sigma}_k^{-1}(\mathbf{x}_t - \boldsymbol{\mu}_k) \right)
+\end{equation}
+
+Model parameters $\{\mathbf{P}, \boldsymbol{\mu}_k, \boldsymbol{\Sigma}_k\}$ are trained via the Baum-Welch Expectation-Maximization algorithm on a rolling 120-session training window. To eliminate look-ahead bias, real-time regime inference uses exclusively forward filtering:
+\begin{equation}
+\alpha_t(j) = p(\mathbf{x}_t \mid S_t = j) \sum_{i=0}^3 \alpha_{t-1}(i) P_{ij}
+\end{equation}
+The active state is classified as $\hat{S}_t = \arg\max_{j} \alpha_t(j)$. To ensure state-label consistency across model re-estimations, hidden states are sorted strictly by ascending conditional mean volatility ($\mu_0 < \mu_1 < \mu_2 < \mu_3$).
+
+\section{Stage 6: Dimensionless Composite Mispricing \texorpdfstring{$M$}{M}-Score}
+The core alpha engine of QuantLens is the dimensionless composite $M$-Score, which synthesizes physical volatility forecasts, market implied volatility, theoretical fair value, and transaction spreads.
+
+\subsection{Mathematical Formulation}
+The $M$-Score integrates four normalized components:
+\begin{enumerate}
+    \item \textbf{Normalized Price Dislocation ($D_{\mathrm{price}}$):}
+    \begin{equation}
+    \delta_{\mathrm{price}} = \frac{P_{\mathrm{market}} - P_{\mathrm{fair}}}{P_{\mathrm{fair}}}, \quad D_{\mathrm{price}} = \delta_{\mathrm{price}} \times 20.0
+    \end{equation}
+    where a $5\%$ price dislocation equals $1.0$ normalized unit.
+    \item \textbf{Normalized Variance Risk Premium ($D_{\mathrm{VRP}}$):}
+    \begin{equation}
+    \delta_{\mathrm{VRP}} = \sigma_{\mathrm{IV}} - \sigma_{\mathrm{forecast}}, \quad D_{\mathrm{VRP}} = \delta_{\mathrm{VRP}} \times 50.0
+    \end{equation}
+    where a $2\%$ volatility spread equals $1.0$ normalized unit.
+    \item \textbf{Directional Greeks Scaling:} Greeks ($\mathcal{V}, \Gamma$) are strictly positive sensitivities. To preserve signal directionality, they are scaled by the sign of the price dislocation:
+    \begin{equation}
+    \mathrm{sgn}_{\delta} = \begin{cases} +1 & \text{if } \delta_{\mathrm{price}} > +0.001 \\ -1 & \text{if } \delta_{\mathrm{price}} < -0.001 \\ 0 & \text{otherwise} \end{cases}
+    \end{equation}
+    \begin{equation}
+    D_{\mathrm{vega}} = \mathrm{sgn}_{\delta} \cdot \min\left(2.5, \frac{\mathcal{V}}{15.0}\right), \quad D_{\mathrm{gamma}} = \mathrm{sgn}_{\delta} \cdot \min\left(2.5, \frac{\Gamma}{0.0003}\right)
+    \end{equation}
+    \item \textbf{Timeframe Coherence Index (TCI):} Modulates score confidence:
+    \begin{equation}
+    \psi_{\mathrm{TCI}} = 1.0 + (\mathrm{TCI} - 0.5) \times 0.4
+    \end{equation}
+\end{enumerate}
+
+The raw composite $M$-Score is computed as:
+\begin{equation}
+M_{\mathrm{raw}} = \left( w_1 D_{\mathrm{price}} + w_2 D_{\mathrm{VRP}} + w_3 D_{\mathrm{vega}} + w_4 D_{\mathrm{gamma}} \right) \times \psi_{\mathrm{TCI}}
+\end{equation}
+with calibrated weights $w_1 = 0.50$, $w_2 = 0.20$, $w_3 = 0.15$, $w_4 = 0.10$.
+
+\subsection{Sign-Consistency Guard and Classification Thresholds}
+To prevent contradictory executions, a strict sign-consistency guard enforces that whenever price deviation exceeds $\pm 3\%$, the $M$-Score matches the deviation sign:
+\begin{equation}
+M = \begin{cases} -|M_{\mathrm{raw}}| & \text{if } \delta_{\mathrm{price}} < -0.03 \text{ and } M_{\mathrm{raw}} > 0 \\ +|M_{\mathrm{raw}}| & \text{if } \delta_{\mathrm{price}} > +0.03 \text{ and } M_{\mathrm{raw}} < 0 \\ M_{\mathrm{raw}} & \text{otherwise} \end{cases}
+\end{equation}
+
+Execution decisions are mapped according to:
+\begin{itemize}
+    \item \textbf{Overpriced Contract ($M \ge +1.20$ or $\delta_{\mathrm{price}} > +5\%$):} Market price significantly exceeds econometric fair value; candidate for short premium / credit spread.
+    \item \textbf{Underpriced Contract ($M \le -1.20$ or $\delta_{\mathrm{price}} < -5\%$):} Market price is depressed relative to fair value; candidate for long option / debit spread.
+    \item \textbf{Fairly Priced ($-1.20 < M < +1.20$):} Dislocation lies within transaction friction band; no execution.
+\end{itemize}
+
+\section{Stage 7: Pre-Trade Risk Management and Capital Allocation}
+Candidate orders generated by the $M$-Score must satisfy four mandatory institutional risk filters:
+\begin{enumerate}
+    \item \textbf{Portfolio Delta Neutrality Bound:} The net portfolio delta across all active positions must satisfy:
+    \begin{equation}
+    |\Delta_{\mathrm{portfolio}}| = \left| \sum_{i=1}^N q_i \Delta_i \cdot \text{LotSize} \right| \le 50.0 \text{ NIFTY units}
+    \end{equation}
+    If net delta approaches the threshold, the desk pairs trades with delta-neutral rebalancing wings.
+    \item \textbf{Liquidity Floor:} Minimum open interest $\mathrm{OI} \ge 100,000$ contracts and daily volume $\ge 25,000$ contracts.
+    \item \textbf{Relative Bid-Ask Spread Limit:}
+    \begin{equation}
+    \frac{\text{Ask} - \text{Bid}}{\text{Mid}} \le 0.08 \quad (8.0\%)
+    \end{equation}
+    \item \textbf{HMM Regime Gatekeeper:} In State 3 (\texttt{EXTREME\_VOL}), all short option signals ($M \ge +1.20$) are blocked automatically.
+    \item \textbf{Capital and Cash Buffer:} Maximum capital utilization is capped at $80\%$ of total capital (Rs.~20.0 Lakhs on Rs.~25.0 Lakh base), preserving a mandatory Rs.~5.0 Lakh cash floor.
+\end{enumerate}
+
+\section{Stage 8: Historically Versioned Indian Derivatives Cost Engine}
+To ensure reported backtest results match live market performance, QuantLens models exact Indian statutory transaction taxes and fees across regulatory effective dates.
+
+\subsection{Statutory Regulatory Cost Schedules}
+Table~\ref{tab:cost_schedules} compares the regulatory schedules before and after the Finance (No. 2) Act 2024 revisions.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Indian Derivatives Transaction Cost Schedules Across Historical Effective Dates}
+\label{tab:cost_schedules}
+\begin{tabular}{llll}
+\toprule
+\textbf{Regulatory Fee Component} & \textbf{Pre-Oct 1, 2024 Rate} & \textbf{Post-Oct 1, 2024 Rate} & \textbf{Tax Assessment Base} \\
+\midrule
+Securities Transaction Tax (STT) & 0.0625\% ($0.000625$) & 0.1000\% ($0.001000$) & Sell-side premium turnover only \\
+NSE Exchange Turnover Fee & 0.0530\% ($0.000530$) & 0.0350\% ($0.000350$) & Total premium turnover (Buy + Sell) \\
+SEBI Regulatory Turnover Fee & 0.0001\% (Rs.~10/Crore) & 0.0001\% (Rs.~10/Crore) & Total premium turnover (Buy + Sell) \\
+Stamp Duty & 0.0030\% ($0.000030$) & 0.0030\% ($0.000030$) & Buy-side premium turnover only \\
+Goods \& Services Tax (GST) & 18.00\% & 18.00\% & (Brokerage + NSE Fee + SEBI Fee) \\
+Brokerage Commission & Rs.~20.00 flat & Rs.~20.00 flat & Per executed order leg \\
+Execution Slippage & 0.25 option points & 0.24 option points & Inside-quote limit order routing \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Mathematical Round-Trip Friction Formulation}
+For a trade entered on date $t_1$ at price $P_1$ and exited on date $t_2$ at price $P_2$ with lot quantity $Q$:
+\begin{align}
+\text{Turnover}_1 &= P_1 \times Q, \quad \text{Turnover}_2 = P_2 \times Q \\
+\text{STT} &= \begin{cases} 
+0.000625 \times \text{Turnover}_{\mathrm{sell}} & \text{if } t < \text{2024-10-01} \\
+0.001000 \times \text{Turnover}_{\mathrm{sell}} & \text{if } t \ge \text{2024-10-01}
+\end{cases} \\
+\text{NSE Fee} &= \begin{cases}
+0.000530 \times (\text{Turnover}_1 + \text{Turnover}_2) & \text{if } t < \text{2024-10-01} \\
+0.000350 \times (\text{Turnover}_1 + \text{Turnover}_2) & \text{if } t \ge \text{2024-10-01}
+\end{cases} \\
+\text{SEBI Fee} &= 0.000001 \times (\text{Turnover}_1 + \text{Turnover}_2) \\
+\text{Stamp Duty} &= 0.000030 \times \text{Turnover}_{\mathrm{buy}} \\
+\text{Brokerage} &= \text{Rs.~}20.00 + \text{Rs.~}20.00 = \text{Rs.~}40.00 \\
+\text{GST} &= 0.18 \times (\text{Brokerage} + \text{NSE Fee} + \text{SEBI Fee}) \\
+\text{Slippage} &= 2 \times 0.25 \times Q
+\end{align}
+
+\subsection{Worked Numerical Round-Trip Friction Example}
+Consider a short put position executed post-October 1, 2024: SELL entry of 195 units at Rs.~100.00, BUY exit at Rs.~70.00:
+\begin{align}
+\text{Turnover}_{\mathrm{sell}} &= 100.00 \times 195 = \text{Rs.~}19,500.00 \\
+\text{Turnover}_{\mathrm{buy}} &= 70.00 \times 195 = \text{Rs.~}13,650.00 \\
+\text{Total Turnover} &= \text{Rs.~}33,150.00 \\
+\text{STT (Sell only)} &= 0.00100 \times 19,500.00 = \text{Rs.~}19.50 \\
+\text{NSE Fee} &= 0.00035 \times 33,150.00 = \text{Rs.~}11.60 \\
+\text{SEBI Fee} &= 0.000001 \times 33,150.00 = \text{Rs.~}0.03 \\
+\text{Stamp Duty (Buy only)} &= 0.00003 \times 13,650.00 = \text{Rs.~}0.41 \\
+\text{Brokerage} &= \text{Rs.~}20.00 + \text{Rs.~}20.00 = \text{Rs.~}40.00 \\
+\text{GST Base} &= 40.00 + 11.60 + 0.03 = \text{Rs.~}51.63 \implies \text{GST} = 0.18 \times 51.63 = \text{Rs.~}9.29 \\
+\text{Slippage} &= 0.25 \times 195 \times 2 = \text{Rs.~}97.50 \\
+\text{Total Frictions} &= 19.50 + 11.60 + 0.03 + 0.41 + 40.00 + 9.29 + 97.50 = \text{Rs.~}178.33
+\end{align}
+Gross profit was $(100 - 70) \times 195 = \text{Rs.~}5,850.00$. Net realized profit after exact statutory deductions was $\text{Rs.~}5,671.67$.
+
+\section{Complete End-to-End Execution Algorithm}
+Listing~\ref{alg:quantlens_pipeline} presents the high-level algorithmic pseudocode for the QuantLens options mispricing engine.
+
+\begin{lstlisting}[language=Python, caption={QuantLens End-to-End Execution Pipeline Pseudocode}, label={alg:quantlens_pipeline}]
+def run_quantlens_daily_cycle(market_date):
+    # 1. Ingest Spot Data and Estimate EGARCH(1,1)-t
+    spot_history = load_spot_history(market_date, lookback=500)
+    log_returns = np.diff(np.log(spot_history))
+    egarch_model = fit_egarch_student_t(log_returns)
+    sigma_forecast = egarch_model.forecast_term_structure(horizon=7)
+    
+    # 2. Update HMM Latent Regime Gatekeeper
+    active_regime = hmm_forward_filter(log_returns[-1], sigma_forecast[0])
+    
+    # 3. Process Live Option Chain across all strikes
+    option_chain = fetch_nse_option_chain(market_date)
+    actionable_candidates = []
+    
+    for contract in option_chain:
+        if contract.oi < 100000 or contract.spread_rel > 0.08:
+            continue
+            
+        # Numerical Brent Inversion for Implied Volatility
+        sigma_iv = brentq_invert_iv(contract.ltp, contract.strike, contract.ttm)
+        greeks = compute_bsm_greeks(contract.strike, contract.ttm, sigma_iv, q=0.0125)
+        fair_price = bsm_price(contract.strike, contract.ttm, sigma_forecast, q=0.0125)
+        
+        # Calculate Composite M-Score
+        m_score = compute_composite_mscore(contract.ltp, fair_price, sigma_iv, 
+                                           sigma_forecast, greeks, active_regime)
+        
+        if abs(m_score) >= 1.20:
+            actionable_candidates.append((contract, m_score, greeks))
+            
+    # 4. Apply Portfolio Risk and Gatekeeping Filters
+    approved_orders = []
+    for candidate, m_score, greeks in actionable_candidates:
+        if active_regime == "EXTREME_VOL" and m_score > 0:
+            continue  # Block short options during crisis
+            
+        projected_delta = portfolio.net_delta + greeks.delta * candidate.qty
+        if abs(projected_delta) <= 50.0 and portfolio.margin_used < 0.80 * CAPITAL:
+            approved_orders.append(candidate)
+            
+    # 5. Simulate Next-Day Open Execution with Versioned Statutory Taxes
+    for order in approved_orders:
+        fill_price = get_next_day_open_price(order.symbol, slippage=0.25)
+        frictions = cost_engine.calculate_friction(order.date, fill_price, order.qty, order.side)
+        ledger.record_trade(order, fill_price, frictions)
+\end{lstlisting}
+\newpage

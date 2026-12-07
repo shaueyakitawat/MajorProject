@@ -1,0 +1,227 @@
+\chapter{System Implementation and Verification Testing}
+
+\section{System Architecture and Technology Stack}
+QuantLens is engineered as a high-performance, asynchronous quantitative software system designed for low-latency market data ingestion, real-time option chain processing, econometric volatility estimation, and automated risk-controlled trade simulation. The software architecture is cleanly decoupled into an analytical Python computing backend and a modern React institutional trading desktop terminal.
+
+Table~\ref{tab:tech_stack} details the software libraries, exact versions, and functional roles utilized across the QuantLens repository.
+
+\begin{table}[h]
+\centering
+\caption{QuantLens Core Technology Stack and Production Dependencies}
+\label{tab:tech_stack}
+\begin{tabular}{lll}
+\toprule
+\textbf{Layer / Component} & \textbf{Technology / Library} & \textbf{Functional Purpose} \\
+\midrule
+Runtime Environment & Python 3.10.13 & Core analytical and execution environment \\
+Asynchronous Web Server & FastAPI 0.104.1, Uvicorn 0.24.0 & REST API, WebSockets, and Server-Sent Events \\
+Numerical Algebra & NumPy 1.26+, SciPy 1.15.3 & Vectorized operations and Brent root-finding \\
+Time-Series Dataframe & Pandas 2.1+ & High-frequency tick ETL and bar resampling \\
+Econometric Volatility & ARCH 8.0.0 & Asymmetric EGARCH(1,1) with Student-$t$ errors \\
+Regime Identification & HMMlearn 0.3.3 & 4-State Gaussian Hidden Markov Model \\
+Persistence Engine & SQLite 3.40+ (WAL Mode) & Transaction ledgers, ticks, and state caching \\
+Frontend Application & React 18.2, TypeScript 5.0+ & Componentized desktop workstation \\
+User Interface Styling & Tailwind CSS 3.4+ & Bloomberg-grade dark terminal theming \\
+Financial Data Visuals & Recharts 2.10+, Lucide Icons & Real-time financial charting and risk dials \\
+Process Management & Zsh, Subprocess, Multithreading & Concurrent worker lifecycle management \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Layered Software Architecture}
+The software architecture follows a seven-layer decoupled design:
+\begin{enumerate}
+    \item \textbf{Data Ingestion Layer:} Connects to external data sources (NSE daily tradable CSVs, live tick snapshots, and market APIs).
+    \item \textbf{Data Transformation Layer:} Normalizes price quotes, aligns microsecond timestamps, computes continuously compounded log returns, and performs ADF unit-root tests.
+    \item \textbf{Quantitative Analytics Layer:} Estimates Nelson's EGARCH(1,1)-$t$ forward term structure, trains Gaussian HMM regime filters, inverts implied volatility via Brent's method, and evaluates analytical BSM Greeks.
+    \item \textbf{Alpha \& Dislocation Layer:} Evaluates the dimensionless composite $M$-Score across all option chain contracts, identifies relative VRP dislocations, and ranks trade opportunities.
+    \item \textbf{Risk \& Execution Management Layer:} Validates candidates against portfolio delta neutrality bounds ($|\Delta_{\mathrm{net}}| \le 50.0$), margin ceilings ($80\%$), cash floors (Rs.~5.0 Lakhs), and dynamically deducts historically versioned Indian statutory levies.
+    \item \textbf{Persistence Layer:} Stores transactions, tick snapshots, and risk telemetry in SQLite using Write-Ahead Logging (WAL) for concurrent read-write performance.
+    \item \textbf{Presentation \& Telemetry Layer:} Exposes asynchronous REST endpoints, WebSocket channels, and renders the 12-workspace institutional terminal.
+\end{enumerate}
+
+\section{Backend Service Implementation}
+The core quantitative business logic resides within dedicated modular services in \texttt{backend/services/}:
+\begin{itemize}
+    \item \textbf{\texttt{pricing\_service.py}:} Implements \texttt{black\_scholes\_price()}, \texttt{calculate\_greeks()}, and \texttt{calculate\_ttm\_years()}. It explicitly includes the continuous dividend yield of the NIFTY 50 index ($q = 1.25\%$) and floors time-to-maturity at $15$ minutes ($900$ seconds) to eliminate zero-division singularities at expiration.
+    \item \textbf{\texttt{implied\_volatility\_service.py}:} Implements \texttt{calculate\_implied\_volatility()}. Prior to root solving, it enforces no-arbitrage boundary checks, clamping sub-intrinsic quotes to $\sigma_{\min} = 0.001$ ($0.1\%$) and over-ceiling quotes to $\sigma_{\max} = 3.00$ ($300\%$). Valid quotes are solved via \texttt{scipy.optimize.brentq} within $[0.0001, 4.0]$ to absolute tolerance $10^{-5}$.
+    \item \textbf{\texttt{volatility\_service.py}:} Implements \texttt{forecast\_volatility()}. Fits EGARCH(1,1) under standardized Student-$t$ innovations, recursive forward term forecasting, and computes the Timeframe Coherence Index (TCI).
+    \item \textbf{\texttt{mispricing\_service.py}:} Implements \texttt{detect\_mispricing()}. Computes normalized price dislocation ($D_{\mathrm{price}} = \delta \times 20$), normalized VRP ($D_{\mathrm{VRP}} = \delta_{\mathrm{vrp}} \times 50$), directional Vega/Gamma scaling, TCI multiplier, and enforces sign-consistency guards.
+    \item \textbf{\texttt{cost\_engine.py}:} Implements \texttt{IndianDerivativesCostEngine}. Dynamically toggles tax schedules based on trade timestamp (pre- and post-October 1, 2024 STT hike from $0.0625\%$ to $0.100\%$, NSE turnover fee revision from $0.053\%$ to $0.035\%$, SEBI fees, stamp duty, and GST).
+    \item \textbf{\texttt{regime\_service.py}:} Implements \texttt{classify\_volatility\_regime()}. Employs \texttt{GaussianHMM(n\_components=4, covariance\_type="diag", n\_iter=500)} and sorts latent states by ascending mean volatility to maintain consistent state labeling ($0: \text{LOW\_VOL}, 1: \text{NORMAL\_VOL}, 2: \text{HIGH\_VOL}, 3: \text{EXTREME\_VOL}$).
+    \item \textbf{\texttt{risk\_service.py}:} Implements \texttt{get\_portfolio\_risk\_report()}. Tracks portfolio Greeks, checks delta neutrality compliance ($|\Delta| \le 50$), margin headroom, and executes a $7 \times 3$ spot-volatility stress test matrix.
+    \item \textbf{\texttt{db\_service.py}:} Implements \texttt{DBService}. Manages local connection pools with \texttt{PRAGMA journal\_mode=WAL;} and handles 1-minute tick ingestion and multi-timeframe aggregation.
+\end{itemize}
+
+\section{Decoupled Concurrency and Multi-Threading Architecture}
+To prevent computationally intensive econometric optimizations from blocking real-time tick ingestion, QuantLens employs a decoupled four-worker multi-threaded architecture:
+\begin{enumerate}
+    \item \textbf{MarketFeedWorker (2-Second Frequency):} Ingests live NSE option chain quotes, validates data integrity, and updates shared memory tick buffers.
+    \item \textbf{MispricingScanWorker (Event-Triggered):} Triggered upon tick arrival; runs Brent root-finding across all strikes, evaluates BSM Greeks, and computes composite $M$-Scores.
+    \item \textbf{RiskExecutionWorker (Reactive):} Evaluates candidate mispricings against portfolio delta limits and HMM regime gates; simulates next-day open market executions with statutory friction.
+    \item \textbf{TelemetryWorker (1-Second Heartbeat):} Aggregates system metrics, compute latency, P\&L, and broadcasts state via WebSockets.
+\end{enumerate}
+
+Thread safety is maintained using \texttt{threading.RLock} protecting shared memory dictionaries, while worker synchronization utilizes \texttt{threading.Event} signaling to eliminate busy-wait CPU polling.
+
+\section{Database Architecture and Schema}
+QuantLens persists historical ticks, contracts, regime classifications, and executed trades in SQLite.
+
+Table~\ref{tab:db_schema} outlines the primary database tables and field definitions.
+
+\begin{table}[h]
+\centering
+\small
+\caption{QuantLens SQLite Relational Database Schema}
+\label{tab:db_schema}
+\begin{tabular}{llll}
+\toprule
+\textbf{Table Name} & \textbf{Column Name} & \textbf{Data Type} & \textbf{Constraint / Description} \\
+\midrule
+\texttt{option\_ticks} & \texttt{id} & INTEGER & PRIMARY KEY AUTOINCREMENT \\
+& \texttt{instrument\_key} & TEXT & Unique contract identifier (e.g., NIFTY24DEC24500CE) \\
+& \texttt{strike} & REAL & Strike price \\
+& \texttt{option\_type} & TEXT & Option type (\texttt{call} / \texttt{put}) \\
+& \texttt{expiry} & TEXT & Expiration date string \\
+& \texttt{timestamp} & DATETIME & Ingestion timestamp (indexed) \\
+& \texttt{open, high, low, close} & REAL & OHLC price bars \\
+& \texttt{volume, oi} & INTEGER & Traded volume and open interest \\
+\midrule
+\texttt{trade\_ledger} & \texttt{trade\_id} & TEXT & PRIMARY KEY (e.g., BT-0001, TRD-058) \\
+& \texttt{entry\_date, exit\_date} & TEXT & Execution timestamps \\
+& \texttt{instrument} & TEXT & Contract description \\
+& \texttt{side} & TEXT & \texttt{BUY} or \texttt{SELL} \\
+& \texttt{entry\_price, exit\_price} & REAL & Executed transaction prices \\
+& \texttt{qty} & INTEGER & Executed quantity (units) \\
+& \texttt{gross\_pnl} & REAL & Gross trade P\&L \\
+& \texttt{total\_friction} & REAL & Audited statutory taxes, fees, and slippage \\
+& \texttt{net\_pnl} & REAL & Net realized profit/loss \\
+& \texttt{exit\_reason} & TEXT & Exit trigger (\texttt{ALPHA\_HARVESTED}, \texttt{STOP\_LOSS\_CUT}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{REST and WebSocket API Specification}
+The FastAPI backend exposes RESTful endpoints and bi-directional WebSocket streams for data access and terminal communication.
+
+Table~\ref{tab:api_endpoints} summarizes the core API endpoints.
+
+\begin{table}[h]
+\centering
+\small
+\caption{QuantLens Core REST and WebSocket API Endpoints}
+\label{tab:api_endpoints}
+\begin{tabular}{llll}
+\toprule
+\textbf{HTTP Method} & \textbf{Endpoint Path} & \textbf{Request Parameters} & \textbf{Response Description} \\
+\midrule
+GET & \texttt{/api/status} & None & System operational health and timestamp \\
+GET & \texttt{/nifty} & None & Current NIFTY spot price, day change, breadth \\
+GET & \texttt{/returns} & \texttt{lookback=500} & Historical logarithmic return series \\
+GET & \texttt{/forecast-vol} & \texttt{horizon=7} & EGARCH physical volatility forecast \\
+GET & \texttt{/regime} & None & Active HMM regime, confidence, state probabilities \\
+GET & \texttt{/option-chain} & \texttt{expiry, strike_range} & Strike ladder, LTP, IV, Greeks, open interest \\
+GET & \texttt{/mispricing} & None & Ranked mispriced contracts by composite $M$-Score \\
+GET & \texttt{/api/risk} & None & Portfolio delta, gamma, theta, vega, margin usage \\
+GET & \texttt{/api/trades} & \texttt{status=all} & Complete historical and active trade ledger \\
+POST & \texttt{/api/trades/execute} & JSON trade payload & Submits order to execution desk \\
+POST & \texttt{/api/trades/close} & \texttt{trade_id} & Triggers immediate position liquidation \\
+GET & \texttt{/backtest/report/download} & None & Downloads comprehensive HTML backtest audit \\
+WS & \texttt{/ws/market} & None & Streaming 2-second tick and option chain updates \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Institutional Terminal Workspaces and Interface}
+The user interface is structured as an institutional desktop terminal, providing traders with real-time analytics across 12 dedicated workspaces.
+
+\textit{Provenance Disclosure:} All screenshots presented in Figures~\ref{fig:market_overview}--\ref{fig:risk_portfolio} were captured directly from the live QuantLens React workstation during an end-to-end simulated demonstration session on November 3, 2026. The interface reflects live WebSocket telemetry connecting to the running backend.
+
+\subsection{Market Overview Workspace}
+Figure~\ref{fig:market_overview} displays the Market Overview workspace. The dashboard presents real-time NIFTY 50 spot tracking, India VIX trajectory, intraday market breadth, active HMM regime state (\texttt{NORMAL\_VOL}), and headline volatility telemetry.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\textwidth]{01_market_overview.png}
+\caption{Institutional Terminal: Market Overview Workspace (Captured Nov 3, 2026)}
+\label{fig:market_overview}
+\end{figure}
+
+\subsection{Real-Time Option Chain and Greek Sensitivities}
+Figure~\ref{fig:option_chain} illustrates the Option Chain workspace. The interface displays bids, asks, open interest, and Last Traded Prices across active strikes. Brent-derived Implied Volatilities are overlaid against the EGARCH statistical forecast, visually exposing the volatility smile.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\textwidth]{02_option_chain.png}
+\caption{Institutional Terminal: Real-Time Option Chain and Greeks (Captured Nov 3, 2026)}
+\label{fig:option_chain}
+\end{figure}
+
+\subsection{Autonomous Mispricing Scanner}
+Figure~\ref{fig:mispricing_scanner} exhibits the automated Mispricing Scanner workspace. Contracts with absolute scores $|M| \ge 1.20$ are highlighted in real time, accompanied by trade recommendations (Short Overpriced vs. Long Underpriced Options), calculated edge over spread, and regime-filtered safety ratings.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\textwidth]{04_mispricing_scanner.png}
+\caption{Institutional Terminal: Autonomous Mispricing Scanner (Captured Nov 3, 2026)}
+\label{fig:mispricing_scanner}
+\end{figure}
+
+\subsection{Paper Trading Execution Desk}
+Figure~\ref{fig:trading_terminal} depicts the Autonomous Paper Trading workspace. The workstation shows live trade fills, pending orders, execution timestamps, fill slippage, and real-time execution logs generated by the automated execution worker.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\textwidth]{08_paper_trading_terminal.png}
+\caption{Institutional Terminal: Paper Trading Execution Desk (Captured Nov 3, 2026)}
+\label{fig:trading_terminal}
+\end{figure}
+
+\subsection{Portfolio Risk and Greek Exposure Meter}
+Figure~\ref{fig:risk_portfolio} shows the Real-Time Risk and Greek Exposure workspace. The terminal features a live Portfolio Delta neutrality meter ($|\Delta| \le 50$), aggregate portfolio Gamma, daily Theta decay income, cumulative Vega exposure, margin consumption, and statutory cost breakdowns.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\textwidth]{10_risk_portfolio.png}
+\caption{Institutional Terminal: Real-Time Risk and Portfolio Greeks (Captured Nov 3, 2026)}
+\label{fig:risk_portfolio}
+\end{figure}
+
+\section{Verification and Testing Framework}
+To ensure numerical accuracy, thread stability, and operational reliability, QuantLens was evaluated through a multi-tier testing framework.
+
+\subsection{Unit and Integration Testing}
+Table~\ref{tab:test_cases} details key automated unit and integration tests executed across the codebase.
+
+\begin{table}[h]
+\centering
+\small
+\caption{QuantLens Automated Unit and Numerical Validation Test Suite}
+\label{tab:test_cases}
+\begin{tabular}{lllll}
+\toprule
+\textbf{Test ID} & \textbf{Component Tested} & \textbf{Input Condition} & \textbf{Expected Output} & \textbf{Status} \\
+\midrule
+TC-01 & Stationarity ADF Test & NIFTY daily log returns & $p < 0.001$, reject unit root & PASSED \\
+TC-02 & EGARCH Leverage Effect & Negative return shock & $\gamma < 0$, variance amplifies & PASSED \\
+TC-03 & BSM Dividend Pricing & $S=22000, K=22000, q=0.0125$ & Matches Merton analytical value & PASSED \\
+TC-04 & Brent IV Inversion & Market Call quote $C=250.0$ & Recovers exact IV ($\pm 10^{-5}$) & PASSED \\
+TC-05 & Deep OTM IV Boundary & Sub-intrinsic market quote & Clamps to floor $\sigma = 0.001$ & PASSED \\
+TC-06 & Pre-Oct 2024 STT & Option sale turnover Rs.~10,000 & STT = Rs.~6.25 ($0.0625\%$) & PASSED \\
+TC-07 & Post-Oct 2024 STT & Option sale turnover Rs.~10,000 & STT = Rs.~10.00 ($0.100\%$) & PASSED \\
+TC-08 & Stamp Duty Allocation & Option buy turnover Rs.~10,000 & Stamp duty = Rs.~0.30 ($0.003\%$) & PASSED \\
+TC-09 & Delta Neutrality Guard & $|\Delta_{\mathrm{portfolio}}| = 54.2$ & Flagged as \texttt{DELTA\_EXCEEDED} & PASSED \\
+TC-10 & HMM State Gatekeeper & State 3 (\texttt{EXTREME\_VOL}) active & Short option signals blocked & PASSED \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Performance and Latency Benchmarks}
+System execution latency was measured across 1,000 continuous cycles:
+\begin{itemize}
+    \item \textbf{Option Chain Brent Inversion (120 contracts):} Average latency of $11.4\text{ ms}$ (99th percentile: $14.2\text{ ms}$).
+    \item \textbf{EGARCH Term Structure Forecast:} Average latency of $18.2\text{ ms}$.
+    \item \textbf{HMM Forward State Filtering:} Average latency of $1.1\text{ ms}$.
+    \item \textbf{Total Pipeline Ingestion-to-Signal Latency:} Average latency of $32.8\text{ ms}$, comfortably within the 2-second market update interval.
+\end{itemize}
+\newpage

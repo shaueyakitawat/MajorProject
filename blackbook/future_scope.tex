@@ -1,0 +1,75 @@
+\chapter{Future Scope}
+
+\section{Overview of Future Research Horizons}
+While QuantLens establishes an institutional-grade quantitative framework for NIFTY 50 options mispricing detection, several architectural, econometric, and hardware extensions offer fertile ground for future academic research and industrial deployment.
+
+\section{Deep Reinforcement Learning for Non-Linear Greek Hedging}
+\subsection{Current Limitation}
+The current framework maintains portfolio delta neutrality ($|\Delta_{\mathrm{portfolio}}| \le 50.0$) using linear rule-based rebalancing thresholds. When market volatility surges, linear hedging rules can incur excessive transaction friction due to frequent rebalancing, or suffer sharp tail losses between discrete rebalancing intervals.
+
+\subsection{Proposed Extension and Mathematical Foundation}
+Future iterations could integrate Deep Reinforcement Learning (DRL) agents---specifically Proximal Policy Optimization (PPO) or Deep Deterministic Policy Gradients (DDPG)---operating in a continuous state-action environment. The continuous state space $\mathbf{s}_t$ encompasses portfolio Greeks ($\Delta_{\mathrm{port}}, \Gamma_{\mathrm{port}}, \Theta_{\mathrm{port}}, \mathcal{V}_{\mathrm{port}}$), prevailing HMM regime posterior probabilities $\gamma_t$, time-to-expiration $T$, and bid-ask spread liquidity. The reward function directly penalizes quadratic hedging variance while incorporating transaction costs:
+\begin{equation}
+R_t = -\left( \Delta \Pi_t \right)^2 - \lambda_{\mathrm{cost}} \cdot \text{Friction}_t
+\end{equation}
+where $\Delta \Pi_t$ represents the change in hedged portfolio value. By learning an optimal non-linear hedging policy, the RL agent can dynamically balance multi-Greek immunization against execution friction under stochastic volatility.
+
+\section{Cross-Asset and Multi-Index Volatility Transmission}
+\subsection{Current Limitation}
+QuantLens currently isolates the NIFTY 50 options chain. In the Indian market, high-beta indices such as BANK NIFTY, FINNIFTY, and MIDCPNIFTY exhibit strong cross-sectional volatility spillovers and co-movement.
+
+\subsection{Proposed Extension and Econometric Modeling}
+Extending the univariate EGARCH framework to a Multivariate GARCH framework---specifically the Dynamic Conditional Correlation (DCC-GARCH) model of Engle (2002)---would enable the engine to capture time-varying cross-index correlations:
+\begin{align}
+\mathbf{r}_t &= \boldsymbol{\mu} + \boldsymbol{\epsilon}_t, \quad \boldsymbol{\epsilon}_t \sim \mathcal{N}(\mathbf{0}, \mathbf{H}_t) \\
+\mathbf{H}_t &= \mathbf{D}_t \mathbf{R}_t \mathbf{D}_t, \quad \mathbf{D}_t = \mathrm{diag}(\sigma_{1, t}, \dots, \sigma_{N, t}) \\
+\mathbf{R}_t &= \left( \mathrm{diag}(\mathbf{Q}_t) \right)^{-1/2} \mathbf{Q}_t \left( \mathrm{diag}(\mathbf{Q}_t) \right)^{-1/2} \\
+\mathbf{Q}_t &= (1 - \alpha - \beta)\bar{\mathbf{Q}} + \alpha \mathbf{z}_{t-1}\mathbf{z}_{t-1}^T + \beta \mathbf{Q}_{t-1}
+\end{align}
+This capability would enable:
+\begin{itemize}
+    \item Multi-index volatility arbitrage (e.g., harvesting dislocations between BANK NIFTY and NIFTY implied volatility spreads).
+    \item Cross-asset dispersion trading, taking directional positions in index options while simultaneously hedging with baskets of constituent single-stock equity options.
+\end{itemize}
+
+\section{Level-3 Limit Order Book Microstructure Modeling}
+\subsection{Current Limitation}
+While the execution engine accounts for statutory taxes and half-spread slippage, high-turnover execution in production requires modeling Limit Order Book (LOB) queue dynamics and price impact.
+
+\subsection{Proposed Extension}
+Future development will integrate Level-3 order book tick feeds from the NSE, employing:
+\begin{enumerate}
+    \item \textbf{Marked Hawkes Point Processes:} Modeling self-exciting and mutually exciting order arrival events:
+    \begin{equation}
+    \lambda_m(t) = \mu_m + \sum_{n=1}^M \int_0^t \alpha_{mn} e^{-\beta_{mn}(t - s)} dN_n(s)
+    \end{equation}
+    to predict impending queue-depletion and order book imbalances prior to trade entry.
+    \item \textbf{Optimal Execution Schedules:} Implementing the Almgren-Chriss framework to divide large institutional orders into Time-Weighted Average Price (TWAP) or Volume-Weighted Average Price (VWAP) child slices, minimizing permanent market impact.
+\end{enumerate}
+
+\section{Hardware Acceleration and Direct Co-Location (FPGA / FIX Engine)}
+\subsection{Current Limitation}
+The current Python backend operates with an average analytical latency of $32.8\text{ ms}$, which is adequate for next-day open executions but vulnerable to latency arbitrage in sub-millisecond Direct Market Access (DMA) regimes.
+
+\subsection{Proposed Extension}
+To achieve ultra-low latency execution:
+\begin{enumerate}
+    \item \textbf{FPGA-Based Pricing Kernels:} Implementing the Black-Scholes formula, standard normal cumulative distribution approximations, and Brent root-finders onto Field Programmable Gate Arrays (FPGAs) using Verilog/VHDL, reducing contract valuation latency to under $500$ nanoseconds.
+    \item \textbf{Direct FIX 4.4 / 5.0 Protocol Connectivity:} Replacing intermediate REST APIs with a high-performance C++ networking engine communicating via the Financial Information eXchange (FIX) protocol, deployed on co-located bare-metal servers at the NSE data center in Bandra Kurla Complex (BKC), Mumbai.
+\end{enumerate}
+
+\section{Physics-Informed Neural Networks (PINNs) for Volatility Surfaces}
+\subsection{Current Limitation}
+The BSM model assumes continuous geometric Brownian motion, requiring localized adjustments to model the volatility smile across strike and maturity dimensions.
+
+\subsection{Proposed Extension}
+Recent advances in Physics-Informed Neural Networks (PINNs) offer a non-parametric alternative for constructing smooth, arbitrage-free local volatility surfaces. A neural network $\mathcal{N}_{\boldsymbol{\theta}}(K, T)$ can be trained to solve the generalized Dupire local volatility equation:
+\begin{equation}
+\sigma_{\mathrm{local}}^2(K, T) = \frac{\frac{\partial C}{\partial T} + (r - q) K \frac{\partial C}{\partial K} + q C}{\frac{1}{2} K^2 \frac{\partial^2 C}{\partial K^2}}
+\end{equation}
+By embedding the partial differential equation directly into the network's loss function alongside observed market option quotes:
+\begin{equation}
+\mathcal{L}(\boldsymbol{\theta}) = \mathcal{L}_{\mathrm{data}}(C_{\mathrm{market}}, C_{\mathrm{model}}) + \lambda_{\mathrm{PDE}} \mathcal{L}_{\mathrm{Dupire}} + \lambda_{\mathrm{no-arb}} \mathcal{L}_{\mathrm{convexity}}
+\end{equation}
+the PINN guarantees that generated volatility surfaces remain strictly free of calendar and butterfly arbitrage.
+\newpage

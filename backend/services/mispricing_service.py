@@ -3,6 +3,7 @@
 
 import math
 import os
+import threading
 from collections import deque
 from typing import Deque
 
@@ -17,6 +18,7 @@ MSCORE_WEIGHTS = {
 MSCORE_Z_WINDOW = int(os.getenv("MSCORE_Z_WINDOW", "60"))
 
 _mscore_window: Deque[float] = deque(maxlen=MSCORE_Z_WINDOW)
+_mscore_lock = threading.Lock()
 
 
 def _finite_or_zero(value: float | None) -> float:
@@ -30,12 +32,15 @@ def _finite_or_zero(value: float | None) -> float:
 
 
 def _z_score(value: float) -> float:
-    _mscore_window.append(value)
-    if len(_mscore_window) < 2:
+    with _mscore_lock:
+        _mscore_window.append(value)
+        snapshot = list(_mscore_window)
+    n = len(snapshot)
+    if n < 2:
         return 0.0
 
-    mean = sum(_mscore_window) / len(_mscore_window)
-    variance = sum((item - mean) ** 2 for item in _mscore_window) / len(_mscore_window)
+    mean = sum(snapshot) / n
+    variance = sum((item - mean) ** 2 for item in snapshot) / n
     std = math.sqrt(variance)
 
     if std <= 0 or not math.isfinite(std):

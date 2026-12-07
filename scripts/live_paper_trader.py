@@ -34,11 +34,44 @@ from backend.services.volatility_service import forecast_volatility
 from backend.services.pricing_service import black_scholes_price, calculate_greeks, calculate_ttm_years
 from backend.services.regime_service import classify_volatility_regime
 from backend.services.mispricing_service import detect_mispricing
+from backend.services.cost_engine import IndianDerivativesCostEngine
 
 OUTPUT_DIR = PROJECT_ROOT / "outputs"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = PROJECT_ROOT / "data" / "nifty_live_snapshots.db"
 AUDIT_CSV_PATH = OUTPUT_DIR / "live_paper_trades_audit.csv"
+
+
+PID_FILE = PROJECT_ROOT / "data" / "live_paper_trader.pid"
+
+
+def acquire_process_lock():
+    """Ensure only ONE live paper trader daemon runs at any given time to eliminate file & terminal thrashing."""
+    try:
+        PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if PID_FILE.exists():
+            try:
+                old_pid = int(PID_FILE.read_text().strip())
+                if old_pid != os.getpid():
+                    os.kill(old_pid, 0)
+                    print(f"⚠️ [SINGLETON LOCK] Found existing daemon PID {old_pid}. Terminating old process to prevent duplicate execution & file flickering...")
+                    os.kill(old_pid, signal.SIGTERM)
+                    time.sleep(1.0)
+            except (OSError, ValueError):
+                pass
+        PID_FILE.write_text(str(os.getpid()))
+    except Exception as e:
+        print(f"[PID LOCK NOTICE] {e}")
+
+
+def release_process_lock():
+    try:
+        if PID_FILE.exists():
+            pid = int(PID_FILE.read_text().strip())
+            if pid == os.getpid():
+                PID_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def calculate_dynamic_volatility_target_and_stop(
@@ -87,8 +120,10 @@ def calculate_dynamic_volatility_target_and_stop(
         price_factor = 0.96
 
     # 3. Dynamic percentages (Positive Asymmetric R:R 1:2.7 to 1:3.5)
+    # Keep BUY stops slightly tighter (<= 8.5% -> ~9.3% net after STT/slippage) to preserve R:R asymmetry.
+    sl_cap = 8.5 if side == "BUY" else max_stop_loss_pct
     dynamic_sl_pct = base_sl_pct * vol_ratio * price_factor
-    dynamic_sl_pct = max(8.5, min(max_stop_loss_pct, dynamic_sl_pct))
+    dynamic_sl_pct = max(8.0 if side == "BUY" else 8.5, min(sl_cap, dynamic_sl_pct))
 
     dynamic_tp_pct = base_tp_pct * vol_ratio * price_factor
     dynamic_tp_pct = max(25.0, min(38.0, dynamic_tp_pct))
@@ -171,19 +206,17 @@ def format_inr(val: float, include_sign: bool = False) -> str:
 
 
 def estimate_round_trip_friction(entry_price: float, exit_price: float, side: str, qty: int) -> float:
-    """Estimate all modeled entry and exit costs for a paper-traded leg."""
-    brokerage = 20.0
-    entry_stt = entry_price * qty * 0.00125 if side == "SELL" else 0.0
-    entry_exchange = entry_price * qty * 0.00053
-    entry_gst = (brokerage + entry_exchange) * 0.18
-    exit_stt = exit_price * qty * 0.00125 if side == "BUY" else 0.0
-    exit_exchange = exit_price * qty * 0.00053
-    exit_gst = (brokerage + exit_exchange) * 0.18
-    return round(
-        brokerage + entry_stt + entry_exchange + entry_gst
-        + brokerage + exit_stt + exit_exchange + exit_gst,
-        2,
+    """Estimate modeled entry and exit statutory/exchange costs using IndianDerivativesCostEngine."""
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    breakdown = IndianDerivativesCostEngine.calculate_round_trip_friction(
+        entry_date=today_str,
+        exit_date=today_str,
+        entry_price=entry_price,
+        exit_price=exit_price,
+        side=side.upper(),
+        qty=qty,
     )
+    return float(breakdown.total_friction)
 
 
 def is_fee_viable_candidate(candidate: dict, side: str, qty: int) -> bool:
@@ -193,15 +226,55 @@ def is_fee_viable_candidate(candidate: dict, side: str, qty: int) -> bool:
     actual_edge_pts = abs(entry_price - fair_price)
     actual_edge_rupees = actual_edge_pts * qty
 
-    # Discard sub-2.0 point noise that cannot overcome execution spread and bid-ask slippage
-    if actual_edge_pts < 2.0:
+    # Discard sub-2.5 point noise that cannot reliably clear bid-ask spread and round-trip slippage
+    if actual_edge_pts < 2.5:
         return False
 
     round_trip_cost = estimate_round_trip_friction(entry_price, fair_price, side, qty)
-    min_ratio = 2.0 if side == "SELL" else 2.5
-    min_gross = 350.0  # Require at least ₹350 true statistical alpha per position
+    min_ratio = 2.2 if side == "SELL" else 2.5
+    min_gross = 450.0  # Require at least ₹450 true statistical alpha per position (~2.3+ pts on 3 lots)
 
     return (actual_edge_rupees >= round_trip_cost * min_ratio) and (actual_edge_rupees >= min_gross)
+
+
+def compute_calendar_aligned_5m_rv(close_5m: pd.Series | None) -> float | None:
+    """
+    Compute unbiased NSE 24-hour realized volatility from 5-minute prices by
+    separating same-session intraday returns (annualized by 74 five-minute return
+    intervals per 375-min NSE session = 18,648/yr) from close-to-open overnight gaps
+    (annualized per overnight transition, 252/yr). Prevents fractional-day gap spikes
+    and 78-bar US session scaling from distorting NSE intraday volatility.
+    """
+    if close_5m is None or len(close_5m) < 10:
+        return None
+    prices = pd.to_numeric(close_5m, errors="coerce").dropna()
+    if len(prices) < 10:
+        return None
+
+    idx = prices.index
+    if isinstance(idx, pd.DatetimeIndex):
+        if idx.tz is not None:
+            idx = idx.tz_convert("Asia/Kolkata")
+        dates = pd.Series(idx.date, index=prices.index)
+        log_ret = np.log(prices / prices.shift(1))
+        same_day = (dates == dates.shift(1))
+        intra_ret = log_ret[same_day].dropna()
+        gap_ret = log_ret[~same_day].dropna()
+
+        if len(intra_ret) < 5:
+            return None
+
+        var_intra = 252.0 * (74.0 / len(intra_ret)) * float(np.sum(np.square(intra_ret)))
+        var_gap = (252.0 * (1.0 / len(gap_ret)) * float(np.sum(np.square(gap_ret)))) if len(gap_ret) > 0 else 0.0
+        total_rv = math.sqrt(max(0.0, var_intra + var_gap))
+        return float(total_rv) if math.isfinite(total_rv) and total_rv > 0 else None
+
+    # Non-datetime fallback scaled to exact 252 * 74 NSE 5-minute return bars/year
+    log_ret = np.log(prices / prices.shift(1)).dropna()
+    if len(log_ret) < 5:
+        return None
+    rv = float(np.sqrt(np.sum(np.square(log_ret)))) * math.sqrt((252.0 * 74.0) / len(log_ret))
+    return rv if math.isfinite(rv) and rv > 0 else None
 
 
 def estimate_leave_one_out_surface_volatility(
@@ -213,12 +286,13 @@ def estimate_leave_one_out_surface_volatility(
 ) -> tuple[float, int]:
     """
     Estimate local IV from neighboring strikes, excluding the candidate itself,
-    with econometric smile & skew adjustment relative to spot moneyness.
+    using leave-one-out weighted linear regression in log-moneyness to eliminate
+    one-sided wing skew distortion, blended lightly with structural volatility.
     """
     if spot <= 0 or strike <= 0 or forecast_volatility <= 0:
         return forecast_volatility, 0
 
-    # Structural index volatility smile/skew adjustment:
+    # Structural index volatility smile/skew adjustment (used when local peers < 4 or structural anchor):
     log_moneyness = math.log(strike / spot)
     if option_type.lower() == "put":
         # OTM puts naturally trade at a structural volatility skew
@@ -238,14 +312,16 @@ def estimate_leave_one_out_surface_volatility(
         if peer_iv is None or peer_ltp is None:
             continue
         try:
+            peer_strike_f = float(peer_strike)
             peer_iv = float(peer_iv)
             peer_ltp = float(peer_ltp)
-            distance = abs(math.log(float(peer_strike) / strike))
+            signed_dx = math.log(peer_strike_f / strike)
+            distance = abs(signed_dx)
         except (TypeError, ValueError, ZeroDivisionError):
             continue
         if not (0.05 <= peer_iv <= 0.80 and peer_ltp > 0 and 0 < distance <= 0.040):
             continue
-        peers.append((distance, peer_iv))
+        peers.append((distance, signed_dx, peer_iv))
 
     if len(peers) < 3:
         fair_iv = forecast_volatility + skew_adj
@@ -253,15 +329,33 @@ def estimate_leave_one_out_surface_volatility(
 
     peers.sort(key=lambda pair: pair[0])
     peers = peers[:8]
-    weights = np.array([1.0 / (distance + 0.002) for distance, _ in peers], dtype=float)
-    ivs = np.array([peer_iv for _, peer_iv in peers], dtype=float)
-    local_iv = float(np.average(ivs, weights=weights))
+    weights = np.array([1.0 / (d + 0.002) for d, _, _ in peers], dtype=float)
+    dxs = np.array([dx for _, dx, _ in peers], dtype=float)
+    ivs = np.array([piv for _, _, piv in peers], dtype=float)
+
+    # Local weighted linear regression IV(dx) = intercept + slope * dx evaluated at candidate dx=0.
+    # Preserves linear skew cleanly on OTM wings instead of pulling edge strikes toward ATM mean.
+    local_iv = None
+    if len(peers) >= 4 and np.ptp(dxs) > 1e-6:
+        try:
+            sw = np.sqrt(weights)
+            X = np.column_stack([sw, sw * dxs])
+            y = sw * ivs
+            beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+            cand_local = float(beta[0])
+            if 0.04 <= cand_local <= 0.80 and math.isfinite(cand_local):
+                local_iv = cand_local
+        except Exception:
+            local_iv = None
+
+    if local_iv is None:
+        local_iv = float(np.average(ivs, weights=weights))
 
     # Econometric local volatility surface:
-    # 85% local peer market smile/skew + 15% structural baseline (forecast + parametric skew).
-    # Unbiased surface ensures fair prices match true market relative value without artificial elevation!
+    # 70% local WLS smile fit + 30% structural baseline (forecast + parametric skew)
+    # so genuine EGARCH/5m realized volatility divergence translates into actionable fair value.
     structural_baseline = forecast_volatility + skew_adj
-    surface_iv = 0.85 * local_iv + 0.15 * structural_baseline
+    surface_iv = 0.70 * local_iv + 0.30 * structural_baseline
     return float(max(0.05, min(0.80, surface_iv))), len(peers)
 
 
@@ -305,12 +399,13 @@ def _evaluate_single_option_candidate(args: tuple) -> dict | None:
         delta_val = greeks.get("delta", 0.5)
 
         is_rich = (ltp > fair_price)
-        if ch_ttm < 0.003:
+        # On Expiry Day & 1-DTE (TTM < 0.0045 yrs, ~< 1.65 calendar days), guard against ATM gamma explosions & BUY theta crush
+        if ch_ttm < 0.0045:
             if is_rich:
-                if abs(item_strike - spot) < 200.0 or abs(delta_val) > 0.18:
+                if abs(item_strike - spot) < 125.0 or abs(delta_val) > 0.25:
                     return None
             else:
-                if not (0.20 <= abs(delta_val) <= 0.55):
+                if not (0.28 <= abs(delta_val) <= 0.55):
                     return None
         elif not (0.10 <= abs(delta_val) <= 0.55):
             return None
@@ -320,18 +415,30 @@ def _evaluate_single_option_candidate(args: tuple) -> dict | None:
             fair_price=fair_price,
             vega=vega,
             gamma=gamma,
-            current_vrp=(iv - egarch_vol),
-            expected_vrp=0.015
+            # Compare against local leave-one-out surface vol (already skew-adjusted),
+            # preventing OTM put/call skew from distorting VRP and M-Score signs.
+            current_vrp=(iv - surface_vol),
+            expected_vrp=0.0
         )
 
         m_score = mispricing.get("m_score", 0.0)
         dev_pct = ((ltp - fair_price) / fair_price) * 100.0
         actual_gap = abs(ltp - fair_price)
 
+        # On 0-1.5 DTE BUY options, require deep statistical dislocation (>= 8.0% dev & >= 1.40 M-score) to overcome rapid theta decay
+        if (not is_rich) and ch_ttm < 0.0045:
+            if not (abs(dev_pct) >= 8.0 and abs(m_score) >= 1.40):
+                return None
+
+        # Require genuine statistical dislocation (>= 4.2% relative mispricing + M-Score conviction)
+        # Empirically eliminates the negative-expectancy < 5% bid-ask noise bucket.
+        strong_mscore = abs(m_score) >= min_mscore
+        extreme_dev = abs(dev_pct) >= 6.5 and abs(m_score) >= 0.95
         if (
             peer_count >= min_surface_peers
-            and ((abs(m_score) >= (min_mscore - 0.2) and actual_gap >= 2.0) or (actual_gap >= 2.5 and abs(dev_pct) >= 4.0))
-            and actual_gap >= 2.0
+            and (strong_mscore or extreme_dev)
+            and abs(dev_pct) >= 4.2
+            and actual_gap >= 2.5
             and abs(dev_pct) <= max_entry_dev_pct
         ):
             return {
@@ -378,15 +485,19 @@ class LiveQuantPaperTrader:
         max_closed_trades: int | None = None,
         target_margin_roi: float | None = None,
         lots_per_trade: int | None = None,
-        max_daily_loss: float | None = None
+        max_daily_loss: float | None = None,
+        on_entry_signal=None,
+        on_exit_signal=None,
     ):
+        self.on_entry_signal = on_entry_signal
+        self.on_exit_signal = on_exit_signal
         self.symbol = symbol
         self.lot_size = lot_size
         self.lots_per_trade = lots_per_trade if lots_per_trade is not None else int(os.getenv("LOTS_PER_TRADE", "3"))
         self.trade_qty = self.lot_size * self.lots_per_trade
         self.max_positions = max_positions
         self.max_short_positions = int(os.getenv("MAX_SHORT_POSITIONS", "4"))
-        self.max_long_positions = int(os.getenv("MAX_LONG_POSITIONS", "2"))
+        self.max_long_positions = int(os.getenv("MAX_LONG_POSITIONS", "3"))
         self.max_daily_closed_trades = max_closed_trades if max_closed_trades is not None else int(os.getenv("MAX_DAILY_TRADES", "50"))
         self.target_margin_roi = target_margin_roi if target_margin_roi is not None else float(os.getenv("TARGET_MARGIN_ROI", "0.50"))
         self.no_eod_squareoff = no_eod_squareoff or (os.getenv("NO_EOD_SQUAREOFF", "0") == "1")
@@ -407,15 +518,17 @@ class LiveQuantPaperTrader:
         self.resume_existing = resume_existing
         self.running = True
 
-        # Capital & Margin Accounting Engine (₹25,00,000 Portfolio)
-        self.total_capital: float = float(os.getenv("TOTAL_CAPITAL", str(total_capital)))
-        self.max_margin_utilization: float = 0.80  # Max 80% used margin (₹20,00,000 max utilized)
-        self.total_trading_margin: float = self.total_capital * self.max_margin_utilization  # ₹20,00,000 available margin
-        self.target_profit_amount: float = self.total_trading_margin * (self.target_margin_roi / 100.0)  # ₹10,000.00 (+0.50% on margin)
-        self.max_short_margin: float = 1600000.0   # Max ₹16.0L short selling margin (~7-8 lots)
-        self.max_long_margin: float = 400000.0     # Max ₹4.0L long option buying margin
-        self.daily_target_min_pct: float = 0.25    # Daily target 0.25% (+₹6,250 on ₹25L)
-        self.daily_target_max_pct: float = 0.50    # Daily target 0.50% (+₹12,500 on ₹25L)
+        # Capital & Margin Accounting Engine (Base seed + cumulative post-filter realized P&L prior to today)
+        self.base_seed_capital: float = float(os.getenv("TOTAL_CAPITAL", str(total_capital)))
+        self.prior_post_filter_pnl: float = self._load_prior_post_filter_pnl("2026-10-12") if resume_existing else 0.0
+        self.total_capital: float = round(self.base_seed_capital + self.prior_post_filter_pnl, 2)
+        self.max_margin_utilization: float = 0.80  # Max 80% used margin (compounded trading margin)
+        self.total_trading_margin: float = round(self.total_capital * self.max_margin_utilization, 2)
+        self.target_profit_amount: float = round(self.total_trading_margin * (self.target_margin_roi / 100.0), 2)
+        self.max_short_margin: float = round(self.total_capital * 0.64, 2)   # 80% of trading margin (64% of capital)
+        self.max_long_margin: float = round(self.total_capital * 0.16, 2)    # 20% of trading margin (16% of capital)
+        self.daily_target_min_pct: float = 0.25
+        self.daily_target_max_pct: float = 0.50
         self.max_daily_loss: float = float(max_daily_loss) if max_daily_loss is not None else float(os.getenv("MAX_DAILY_LOSS", "15000.0"))  # 0.60% daily loss limit on ₹25L capital
         self.strike_loss_counts: dict[tuple[float, str, str], int] = {}  # Tracks session losses per strike
 
@@ -440,7 +553,7 @@ class LiveQuantPaperTrader:
         self.last_chain_data: dict = {}
 
         # Real-Time Pricing & Volatility Parameters
-        self.spot_history: deque = deque(maxlen=180)  # Rolling 5s spot ticks (last 15 mins)
+        self.spot_history: deque = deque(maxlen=600)  # Time-indexed (epoch, spot) ticks covering >= 15 mins of live + seeded 5m bars
         self.session_spot_sum: float = 0.0
         self.session_spot_count: int = 0
         self.session_vwap: float = 0.0
@@ -461,7 +574,12 @@ class LiveQuantPaperTrader:
         # Multi-Threaded Parallel Execution Architecture Primitives
         self.trade_lock = threading.RLock()
         self.feed_lock = threading.Lock()
+        self._data_cond = threading.Condition(self.feed_lock)
+        self._db_lock = threading.Lock()
+        self._db_conn: sqlite3.Connection | None = None
         self.latest_chains: list[dict] = []
+        self.latest_snapshot: dict | None = None
+        self.feed_seq: int = 0
         self._new_data_event = threading.Event()
         self.cycle_count: int = 0
         self.scan_latency_ms: float = 0.0
@@ -553,39 +671,69 @@ class LiveQuantPaperTrader:
             return 0.0
         return round((self.today_net_pnl / self.total_capital) * 100.0, 3)
 
+    def _spot_at_lookback(self, lookback_sec: float) -> float | None:
+        """Return historical spot price closest to (now - lookback_sec) using true timestamps."""
+        if len(self.spot_history) < 2 or self.current_spot <= 0:
+            return None
+        entries = list(self.spot_history)
+        if isinstance(entries[0], (tuple, list)):
+            now_ep = entries[-1][0]
+            target_ep = now_ep - lookback_sec
+            # Require at least 40% of the target lookback window to avoid equating 2.5h old bars or 10s ticks
+            if (now_ep - entries[0][0]) < min(60.0, lookback_sec * 0.2):
+                return float(entries[0][1])
+            best = min(entries, key=lambda item: abs(item[0] - target_ep))
+            return float(best[1])
+        # Legacy float-only fallback
+        fallback_n = 60 if lookback_sec <= 360 else 180
+        idx = max(0, len(entries) - fallback_n)
+        return float(entries[idx])
+
     @property
     def spot_drift_15m(self) -> float:
-        """Rolling spot drift over the past 15 minutes (full 180-tick rolling buffer)."""
-        if len(self.spot_history) >= 6:
-            return round(float(self.current_spot - self.spot_history[0]), 2)
-        return 0.0
+        """Rolling spot drift over the true past 15 minutes (900 seconds)."""
+        if len(self.spot_history) < 6 or self.current_spot <= 0:
+            return 0.0
+        ref = self._spot_at_lookback(900.0)
+        return round(float(self.current_spot - ref), 2) if ref else 0.0
 
     @property
     def spot_drift_5m(self) -> float:
-        """Rolling spot drift over the past 5 minutes (last ~60 ticks at 5s intervals)."""
-        if len(self.spot_history) >= 60:
-            return round(float(self.current_spot - list(self.spot_history)[-60]), 2)
-        elif len(self.spot_history) >= 6:
-            return round(float(self.current_spot - self.spot_history[0]), 2)
-        return 0.0
+        """Rolling spot drift over the true past 5 minutes (300 seconds)."""
+        if len(self.spot_history) < 6 or self.current_spot <= 0:
+            return 0.0
+        ref = self._spot_at_lookback(300.0)
+        return round(float(self.current_spot - ref), 2) if ref else 0.0
 
     @property
     def macro_session_bias(self) -> str:
         """
         Macro intraday directional anchor based on Open price, VWAP, and multi-timeframe spot progression:
-        - 'MACRO_BEARISH': Spot is below session open by >= 15 pts AND below VWAP.
+        - 'MACRO_BEARISH': Spot is below session open by >= 15 pts AND below VWAP,
+                           OR spot has reversed >= 45 pts from session high and is trading below VWAP - 3.
                            In this state, SELL PUT is strictly forbidden.
-        - 'MACRO_BULLISH': Spot is above session open by >= 15 pts AND above VWAP.
+        - 'MACRO_BULLISH': Spot is above session open by >= 15 pts AND above VWAP,
+                           OR spot has reversed >= 45 pts from session low and is trading above VWAP + 3.
                            In this state, SELL CALL is strictly forbidden.
-        - 'MACRO_NEUTRAL': Market is within range of open/VWAP.
+        - 'MACRO_NEUTRAL': Market is within range of open/VWAP without decisive reversal.
         """
         if self.current_spot <= 0:
             return "MACRO_NEUTRAL"
         open_s = self.session_open_spot if self.session_open_spot > 0 else self.current_spot
         vwap = self.session_vwap if self.session_vwap > 0 else self.current_spot
 
-        # Asymmetric range hurdle: If market already suffered a severe session drop (>= 35 pts),
-        # require stronger evidence (>= +25 pts over open AND > VWAP) before declaring MACRO_BULLISH
+        # Prior intraday extreme moves & reversals from intraday extremes
+        reversal_from_high = (self.session_high_spot - self.current_spot) if self.session_high_spot > 0 else 0.0
+        reversal_from_low = (self.current_spot - self.session_low_spot) if self.session_low_spot > 0 else 0.0
+
+        # 1. Structural Reversal Check: If the market suffered a major intraday reversal (>= 45 pts from high/low)
+        # and has crossed VWAP, update macro session bias to reflect the new prevailing flow
+        if reversal_from_high >= 45.0 and self.current_spot <= (vwap - 3.0):
+            return "MACRO_BEARISH"
+        if reversal_from_low >= 45.0 and self.current_spot >= (vwap + 3.0):
+            return "MACRO_BULLISH"
+
+        # 2. Asymmetric range hurdle from session open
         prior_drop = (open_s - self.session_low_spot) if self.session_low_spot > 0 else 0.0
         bull_hurdle = 25.0 if prior_drop >= 35.0 else 15.0
 
@@ -621,18 +769,27 @@ class LiveQuantPaperTrader:
         d5 = self.spot_drift_5m
         macro = self.macro_session_bias
 
-        # In a macro bearish session, a short-term bounce is NEVER 'STRONG_BULLISH'
+        # 1. Intraday Momentum Breakout / Breakdown Override:
+        # If spot is decisively below VWAP by >= 8 pts with heavy downward momentum,
+        # do not artificially trap the market into CHOPPY_NEUTRAL!
+        if self.current_spot <= (vwap - 8.0) and d15 <= -10.0 and d5 <= -2.0:
+            return "STRONG_BEARISH"
+        if self.current_spot >= (vwap + 8.0) and d15 >= 10.0 and d5 >= 2.0:
+            return "STRONG_BULLISH"
+
+        # 2. In a macro bearish session, a short-term bounce is NEVER 'STRONG_BULLISH'
         if macro == "MACRO_BEARISH":
             if self.current_spot <= (vwap + 4.0) and (d15 <= -10.0 or d5 <= -2.0):
                 return "STRONG_BEARISH"
             return "CHOPPY_NEUTRAL"
 
-        # In a macro bullish session, a short-term pullback is NEVER 'STRONG_BEARISH'
+        # 3. In a macro bullish session, a short-term pullback is NEVER 'STRONG_BEARISH'
         if macro == "MACRO_BULLISH":
             if self.current_spot >= (vwap - 4.0) and (d15 >= 10.0 or d5 >= 2.0):
                 return "STRONG_BULLISH"
             return "CHOPPY_NEUTRAL"
 
+        # 4. Standard drift thresholds
         if self.current_spot >= (vwap + 5.0) and d15 >= 14.0 and d5 >= 0.0:
             return "STRONG_BULLISH"
         elif self.current_spot <= (vwap - 5.0) and d15 <= -14.0 and d5 <= 0.0:
@@ -640,7 +797,7 @@ class LiveQuantPaperTrader:
         else:
             return "CHOPPY_NEUTRAL"
 
-    def is_strike_in_cooldown(self, strike: float, opt_type: str, expiry: str = "", cooldown_seconds: float = 300.0) -> bool:
+    def is_strike_in_cooldown(self, strike: float, opt_type: str, expiry: str = "", cooldown_seconds: float = 600.0) -> bool:
         """Prevent re-entering the exact same strike/type/expiry within cooldown window unless spot has moved significantly."""
         key = (float(strike), str(opt_type).lower(), str(expiry))
         legacy_key = (float(strike), str(opt_type).lower(), "")
@@ -661,14 +818,37 @@ class LiveQuantPaperTrader:
             last_exit, exit_spot = float(entry), self.current_spot
 
         elapsed = time.time() - last_exit
-        # If stopped out once, enforce a 15-minute (900s) cooldown before reconsidering
+        # If stopped out once, enforce a 15-minute (900s) cooldown; after wins, 10m (600s) to stop repeat churn
         cooldown_needed = 900.0 if (self.strike_loss_counts.get(key, 0) == 1 or self.strike_loss_counts.get(legacy_key, 0) == 1) else cooldown_seconds
         if elapsed >= cooldown_needed:
             return False
-        # If spot index has migrated away by >= 35 points from the exit spot, the local regime has changed, allow re-entry
-        if abs(self.current_spot - exit_spot) >= 35.0:
+        # Require meaningful >= 65 pt regime shift before overriding active strike cooldown
+        if abs(self.current_spot - exit_spot) >= 65.0:
             return False
         return True
+
+    def _load_prior_post_filter_pnl(self, start_date: str = "2026-10-12") -> float:
+        """Sum post-filter closed realized net P&L strictly prior to today for seamless equity compounding."""
+        try:
+            if not DB_PATH.exists():
+                return 0.0
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            conn = sqlite3.connect(DB_PATH, timeout=5.0)
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(COALESCE(net_pnl, 0.0)), 0.0)
+                FROM live_paper_trades
+                WHERE status = 'CLOSED'
+                  AND length(entry_timestamp) >= 10
+                  AND substr(entry_timestamp, 1, 10) >= ?
+                  AND substr(entry_timestamp, 1, 10) < ?
+                """,
+                (start_date, today_str),
+            ).fetchone()
+            conn.close()
+            return round(float(row[0] or 0.0), 2) if row else 0.0
+        except Exception:
+            return 0.0
 
     def _load_session_trades_from_db(self):
         """
@@ -685,6 +865,29 @@ class LiveQuantPaperTrader:
             cur = conn.cursor()
 
             today_str = datetime.now().strftime("%Y-%m-%d")
+            today_date = datetime.now().date()
+
+            # Auto-close any legacy OPEN positions whose option expiry has already passed
+            stale_open_rows = cur.execute(
+                "SELECT trade_id, expiry, current_price, entry_price, side, qty, friction_cost FROM live_paper_trades WHERE status = 'OPEN'"
+            ).fetchall()
+            expired_closed_count = 0
+            for sr in stale_open_rows:
+                exp_val = str(sr["expiry"] or "").strip()
+                if exp_val:
+                    try:
+                        import dateutil.parser as _dp
+                        if _dp.parse(exp_val).date() < today_date:
+                            cur.execute(
+                                "UPDATE live_paper_trades SET status='CLOSED', exit_time=?, exit_reason=? WHERE trade_id=?",
+                                ("15:30:00", "EOD_EXPIRED_STALE_AUTO_CLOSE", sr["trade_id"])
+                            )
+                            expired_closed_count += 1
+                    except Exception:
+                        pass
+            if expired_closed_count > 0:
+                conn.commit()
+                self.log(f"🧹 Auto-closed {expired_closed_count} expired legacy OPEN position(s) in SQLite.")
 
             # Determine highest trade counter
             row = cur.execute(
@@ -704,7 +907,16 @@ class LiveQuantPaperTrader:
                     d["type"] = d["option_type"]
                     d["entry_epoch"] = time.time() - d.get("holding_seconds", 0.0)
                     d["converged"] = bool(d.get("converged", 0))
-                    d.setdefault("delta", 0.5)
+                    # Restore true delta
+                    d_delta = d.get("delta")
+                    if d_delta is None or d_delta == 0.0 or d_delta == 0.5:
+                        t_ttm = calculate_ttm_years(d.get("expiry", ""))
+                        g_val = calculate_greeks(
+                            self.current_spot or d.get("entry_spot", 25250.0),
+                            d["strike"], t_ttm, self.implied_r, self.atm_iv, d["type"], self.dividend_yield
+                        )
+                        d_delta = g_val.get("delta", 0.25 if str(d["type"]).lower() == "call" else -0.25)
+                    d["delta"] = d_delta
                     d.setdefault("theta", -10.0)
                     d.setdefault("vega", 15.0)
 
@@ -748,22 +960,48 @@ class LiveQuantPaperTrader:
                 d["entry_time"] = d.get("entry_time", "--:--")
                 self.closed_trades.append(d)
                 pnl_val = d.get("realized_pnl") if d.get("realized_pnl") is not None else d.get("net_pnl", 0.0)
+                k = (float(d["strike"]), str(d["type"]).lower(), str(d.get("expiry", "")))
+                try:
+                    exit_hhmmss = str(d.get("exit_time") or "00:00:00")
+                    exit_dt = datetime.strptime(f"{today_str} {exit_hhmmss}", "%Y-%m-%d %H:%M:%S")
+                    exit_ep = exit_dt.timestamp()
+                except Exception:
+                    exit_ep = 0.0
+                exit_spot_seed = float(d.get("entry_spot") or self.current_spot or 0.0)
+                if exit_ep > 0:
+                    prev_cd = self.strike_cooldown.get(k)
+                    if not prev_cd or (isinstance(prev_cd, tuple) and exit_ep > prev_cd[0]):
+                        self.strike_cooldown[k] = (exit_ep, exit_spot_seed)
                 if pnl_val < 0:
-                    k = (float(d["strike"]), str(d["type"]).lower(), str(d.get("expiry", "")))
                     self.strike_loss_counts[k] = self.strike_loss_counts.get(k, 0) + 1
+                    if exit_ep > 0:
+                        d_type_l = str(d.get("type", "")).lower()
+                        if d.get("side") == "SELL" and d_type_l == "call":
+                            self.last_short_call_stop_epoch = max(self.last_short_call_stop_epoch, exit_ep)
+                        elif d.get("side") == "SELL" and d_type_l == "put":
+                            self.last_short_put_stop_epoch = max(self.last_short_put_stop_epoch, exit_ep)
+                        elif d.get("side") == "BUY" and d_type_l == "call":
+                            self.last_long_call_stop_epoch = max(self.last_long_call_stop_epoch, exit_ep)
+                        elif d.get("side") == "BUY" and d_type_l == "put":
+                            self.last_long_put_stop_epoch = max(self.last_long_put_stop_epoch, exit_ep)
 
             # 3. Seed today's spot history and session VWAP from recorded trades
             cur.execute(
-                "SELECT entry_spot FROM live_paper_trades WHERE (entry_timestamp LIKE ? OR entry_timestamp IS NULL) AND entry_spot > 0 ORDER BY entry_time ASC",
+                "SELECT entry_timestamp, entry_spot FROM live_paper_trades WHERE (entry_timestamp LIKE ? OR entry_timestamp IS NULL) AND entry_spot > 0 ORDER BY entry_time ASC",
                 (f"{today_str}%",)
             )
             for sr in cur.fetchall():
-                s_val = float(sr[0])
+                s_ts_raw = sr[0]
+                s_val = float(sr[1])
                 if self.session_open_spot <= 0.0:
                     self.session_open_spot = s_val
                 self.session_spot_sum += s_val
                 self.session_spot_count += 1
-                self.spot_history.append(s_val)
+                try:
+                    ep = datetime.fromisoformat(str(s_ts_raw)).timestamp() if s_ts_raw else time.time()
+                except Exception:
+                    ep = time.time()
+                self.spot_history.append((ep, s_val))
             if self.session_spot_count > 0:
                 self.session_vwap = round(self.session_spot_sum / self.session_spot_count, 2)
 
@@ -773,22 +1011,30 @@ class LiveQuantPaperTrader:
             self.log(f"Ledger restore notice: {e}")
 
     def _bootstrap_intraday_market_state(self):
-        """Bootstrap true NSE session Open, High, Low, and 5m candle history so the trader never starts 'blind'."""
+        """Bootstrap true NSE session Open, High, Low, and 5m candle history with accurate timestamps."""
         try:
             from backend.services.data_service import fetch_nifty_data
             df_5m = fetch_nifty_data(self.symbol, timeframe="5m")
             if df_5m is not None and not df_5m.empty:
+                today_str = datetime.now().strftime("%Y-%m-%d")
                 last_date_str = str(df_5m['Date'].iloc[-1])[:10]
-                session_candles = df_5m[df_5m['Date'].astype(str).str.startswith(last_date_str)]
+                if last_date_str != today_str:
+                    self.log(f"ℹ️ [INTRADAY SEED] Waiting for today's ({today_str}) live NSE open; skipping prior-day ({last_date_str}) VWAP contamination.")
+                    return
+                session_candles = df_5m[df_5m['Date'].astype(str).str.startswith(today_str)]
                 if not session_candles.empty:
                     self.session_open_spot = float(session_candles.iloc[0]['Open'])
                     self.session_high_spot = float(session_candles['High'].max())
                     self.session_low_spot = float(session_candles['Low'].min())
-                    # Pre-seed rolling spot history with recent 5m candle closes (up to last 30 bars)
-                    recent_closes = session_candles['Close'].tolist()
-                    for c_val in recent_closes[-30:]:
-                        c_flt = float(c_val)
-                        self.spot_history.append(c_flt)
+                    # Pre-seed rolling spot history with timestamped 5m candle closes (up to last 30 bars)
+                    tail_candles = session_candles.tail(30)
+                    for _, row in tail_candles.iterrows():
+                        c_flt = float(row['Close'])
+                        try:
+                            c_ep = pd.to_datetime(row['Date']).timestamp()
+                        except Exception:
+                            c_ep = time.time()
+                        self.spot_history.append((c_ep, c_flt))
                         self.session_spot_sum += c_flt
                         self.session_spot_count += 1
                     if self.session_spot_count > 0:
@@ -808,17 +1054,32 @@ class LiveQuantPaperTrader:
             self.log("Interrupt received! Initiating safe shutdown and exporting report...")
             self.running = False
             self._new_data_event.set()
+            try:
+                with self._data_cond:
+                    self._data_cond.notify_all()
+            except Exception:
+                pass
 
         signal.signal(signal.SIGINT, handle_exit)
         signal.signal(signal.SIGTERM, handle_exit)
 
+    def _get_db_conn(self) -> sqlite3.Connection:
+        """Return a persistent WAL-mode SQLite connection for low-latency writes."""
+        if self._db_conn is None:
+            DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(DB_PATH, timeout=10.0, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            self._db_conn = conn
+        return self._db_conn
+
     def _init_sqlite_ledger(self):
         """Initialize SQLite table for persistent, crash-proof paper trade audit."""
         try:
-            DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            cur.execute("""
+            with self._db_lock:
+                conn = self._get_db_conn()
+                cur = conn.cursor()
+                cur.execute("""
             CREATE TABLE IF NOT EXISTS live_paper_trades (
                 trade_id TEXT PRIMARY KEY,
                 strategy TEXT NOT NULL,
@@ -850,50 +1111,49 @@ class LiveQuantPaperTrader:
                 status TEXT NOT NULL
             )
             """)
-            for col in ["target_price", "stop_price"]:
-                try:
-                    cur.execute(f"ALTER TABLE live_paper_trades ADD COLUMN {col} REAL")
-                except Exception:
-                    pass
-            conn.commit()
-            conn.close()
+                for col in ["target_price", "stop_price", "delta"]:
+                    try:
+                        cur.execute(f"ALTER TABLE live_paper_trades ADD COLUMN {col} REAL")
+                    except Exception:
+                        pass
+                conn.commit()
         except Exception as e:
             self.log(f"SQLite ledger init warning: {e}")
 
     def _persist_trade(self, t: dict):
         """
-        Immediately save/update trade record in SQLite & append to audit CSV.
-        Guarantees zero data loss even if the terminal drops or system sleeps.
+        Immediately save/update trade record in WAL-mode SQLite.
+        Uses persistent thread-safe connection to eliminate per-tick file-descriptor churn.
         """
-        conn = None
-        try:
-            conn = sqlite3.connect(DB_PATH, timeout=10.0)
-            cur = conn.cursor()
-            cur.execute("""
+        with self._db_lock:
+            try:
+                conn = self._get_db_conn()
+                cur = conn.cursor()
+                cur.execute("""
             INSERT OR REPLACE INTO live_paper_trades (
                 trade_id, strategy, instrument, strike, option_type, expiry, side, qty,
                 entry_price, current_price, target_price, stop_price, entry_fair, entry_spot, entry_mscore, entry_dev_pct,
                 entry_time, entry_timestamp, exit_price, exit_time, exit_reason,
-                gross_pnl, net_pnl, friction_cost, return_pct, converged, holding_seconds, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                gross_pnl, net_pnl, friction_cost, return_pct, converged, holding_seconds, status, delta
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
-                t["trade_id"], t["strategy"], t["instrument"], t["strike"], t["type"], t["expiry"],
-                t["side"], t["qty"], t["entry_price"], t.get("current_price"), t.get("target_price"), t.get("stop_price"),
-                t["entry_fair"], t["entry_spot"], t["entry_mscore"], t["entry_dev_pct"], t["entry_time"],
-                t["entry_timestamp"], t.get("exit_price"), t.get("exit_time"), t.get("exit_reason"),
-                t.get("gross_pnl", 0.0), t.get("net_pnl", 0.0), t.get("friction_cost", 0.0),
-                t.get("return_pct", 0.0), 1 if t.get("converged", False) else 0,
-                t.get("holding_seconds", 0.0), t["status"]
-            ))
-            conn.commit()
-        except Exception as exc:
-            self.log(f"Ledger persistence error: {exc}")
-        finally:
-            if conn:
+                    t["trade_id"], t["strategy"], t["instrument"], t["strike"], t["type"], t["expiry"],
+                    t["side"], t["qty"], t["entry_price"], t.get("current_price"), t.get("target_price"), t.get("stop_price"),
+                    t["entry_fair"], t["entry_spot"], t["entry_mscore"], t["entry_dev_pct"], t["entry_time"],
+                    t["entry_timestamp"], t.get("exit_price"), t.get("exit_time"), t.get("exit_reason"),
+                    t.get("gross_pnl", 0.0), t.get("net_pnl", 0.0), t.get("friction_cost", 0.0),
+                    t.get("return_pct", 0.0), 1 if t.get("converged", False) else 0,
+                    t.get("holding_seconds", 0.0), t["status"], t.get("delta", 0.25)
+                ))
+                conn.commit()
+            except Exception as exc:
+                self.log(f"Ledger persistence error: {exc}")
                 try:
-                    conn.close()
+                    if self._db_conn is not None:
+                        self._db_conn.close()
                 except Exception:
                     pass
+                self._db_conn = None
 
 
     def get_sorted_closed_trades(self, reverse: bool = True) -> list:
@@ -947,10 +1207,11 @@ class LiveQuantPaperTrader:
 
                 sample_annual_vol = float(ret_series.std() * np.sqrt(252))
 
-                # Multi-timeframe Volatility Fusion
+                # Multi-timeframe Volatility Fusion (Daily EGARCH + Calendar-Aligned 5m NSE 24h RV)
                 vol_res = forecast_volatility(pd.Series(ret_series.values.flatten()), close_5m)
                 daily_vol = vol_res.get("daily_vol", sample_annual_vol)
-                intraday_5m_vol = vol_res.get("intraday_vol")
+                clean_5m_rv = compute_calendar_aligned_5m_rv(close_5m)
+                intraday_5m_vol = clean_5m_rv if clean_5m_rv is not None else vol_res.get("intraday_vol")
 
                 self.daily_vol = float(daily_vol) if 0.05 <= daily_vol <= 0.45 else sample_annual_vol
 
@@ -1013,42 +1274,24 @@ class LiveQuantPaperTrader:
                 except Exception:
                     pass
 
-            self.current_spot = primary_chain.get("spot_price", self.current_spot)
-            self.last_chain_data = primary_chain
-            self.active_chains = chains
-            if self.initial_spot == 0 and self.current_spot > 0:
-                self.initial_spot = self.current_spot
-            if self.session_open_spot <= 0 and self.current_spot > 0:
-                self.session_open_spot = self.current_spot
-            if self.session_high_spot <= 0 or self.current_spot > self.session_high_spot:
-                self.session_high_spot = self.current_spot
-            if self.session_low_spot <= 0 or self.current_spot < self.session_low_spot:
-                self.session_low_spot = self.current_spot
-
+            spot_val = float(primary_chain.get("spot_price", self.current_spot) or self.current_spot)
+            if spot_val <= 0:
+                return None
             chain_list = primary_chain.get("chain", [])
             expiry = primary_chain.get("expiry_date", "")
-            self.current_ttm = calculate_ttm_years(expiry)
+            ttm_val = calculate_ttm_years(expiry)
 
-            # 1. Real-Time High-Frequency Spot Ticks & Realized Volatility
-            if self.current_spot > 0:
-                self.session_spot_sum += self.current_spot
-                self.session_spot_count += 1
-                self.session_vwap = round(self.session_spot_sum / self.session_spot_count, 2)
-                self.spot_history.append(self.current_spot)
-                if len(self.spot_history) >= 4:
-                    arr = np.array(self.spot_history)
-                    rets = np.diff(np.log(arr))
-                    if len(rets) > 1 and np.std(rets) > 0:
-                        # Annualize: 252 trading days * 375 mins * 6 intervals/min = 567,000 intervals/year
-                        calc_vol = float(np.std(rets) * np.sqrt(567000))
-                        if 0.04 <= calc_vol <= 0.60:
-                            self.tick_vol = round(calc_vol, 4)
+            # Compute consistent local metrics first before committing atomically under _data_cond
+            calc_tick_vol = self.tick_vol
+            calc_atm_strike = self.atm_strike
+            calc_atm_iv = self.atm_iv
+            calc_r = self.implied_r
+            calc_fwd = self.forward_price
 
-            # 2. Extract Real-Time ATM Strike & Live ATM Implied Volatility
             strikes = [x.get("strike", 0.0) for x in chain_list if x.get("strike")]
             if strikes:
-                self.atm_strike = min(strikes, key=lambda k: abs(k - self.current_spot))
-                atm_item = next((x for x in chain_list if x.get("strike") == self.atm_strike), None)
+                calc_atm_strike = min(strikes, key=lambda k: abs(k - spot_val))
+                atm_item = next((x for x in chain_list if x.get("strike") == calc_atm_strike), None)
                 if atm_item:
                     call_opt = atm_item.get("call") or {}
                     put_opt = atm_item.get("put") or {}
@@ -1056,106 +1299,170 @@ class LiveQuantPaperTrader:
                     p_iv = put_opt.get("iv") or 0.0
                     valid_ivs = [v for v in [c_iv, p_iv] if 0.05 <= v <= 0.80]
                     if valid_ivs:
-                        self.atm_iv = round(float(np.mean(valid_ivs)), 4)
+                        calc_atm_iv = round(float(np.mean(valid_ivs)), 4)
 
-                    # 3. Derive Real-Time Implied Risk-Free Rate (r) via Put-Call Parity:
-                    # c - p = S*e^(-q*T) - K*e^(-r*T)  =>  e^(-r*T) = [S*e^(-q*T) - (c - p)] / K
                     c_ltp = call_opt.get("ltp")
                     p_ltp = put_opt.get("ltp")
-                    if c_ltp and p_ltp and self.current_ttm > 0:
+                    ch_implied_r = primary_chain.get("implied_r")
+                    if ch_implied_r is not None and -0.08 <= float(ch_implied_r) <= 0.15:
+                        calc_r = round(float(ch_implied_r), 4)
+                    elif c_ltp and p_ltp and ttm_val > 0 and calc_atm_strike > 0:
                         q = self.dividend_yield
-                        t = self.current_ttm
-                        val = (self.current_spot * np.exp(-q * t) - (c_ltp - p_ltp)) / self.atm_strike
+                        t = ttm_val
+                        val = (spot_val * np.exp(-q * t) - (c_ltp - p_ltp)) / calc_atm_strike
                         if val > 0:
-                            calc_r = - (1.0 / t) * np.log(val)
-                            if 0.04 <= calc_r <= 0.095:
-                                self.implied_r = round(float(calc_r), 4)
+                            r_est = - (1.0 / t) * np.log(val)
+                            if -0.12 <= r_est <= 0.18:
+                                calc_r = round(max(-0.08, min(0.15, float(r_est))), 4)
+                    if c_ltp and p_ltp and ttm_val > 0 and calc_atm_strike > 0:
+                        calc_fwd = round(float(calc_atm_strike + np.exp(calc_r * ttm_val) * (c_ltp - p_ltp)), 2)
+                    elif ttm_val > 0:
+                        calc_fwd = round(float(spot_val * np.exp((calc_r - self.dividend_yield) * ttm_val)), 2)
 
-                    # 4. Derive Real-Time Synthetic Forward Price (F):
-                    if c_ltp and p_ltp and self.current_ttm > 0:
-                        self.forward_price = round(float(self.atm_strike + np.exp(self.implied_r * self.current_ttm) * (c_ltp - p_ltp)), 2)
-                    else:
-                        self.forward_price = round(float(self.current_spot * np.exp((self.implied_r - self.dividend_yield) * self.current_ttm)), 2)
-
-            # 5. Background EGARCH update
+            # Background EGARCH update
             self.update_volatility_model()
 
-            # Keep the fair-value volatility independent from the option premium being tested.
-            fused = (0.65 * self.intraday_vol) + (0.35 * self.daily_vol)
-            if self.tick_vol and abs(self.tick_vol - self.atm_iv) < 0.15:
-                fused = 0.85 * fused + 0.15 * self.tick_vol
-            self.egarch_vol = float(round(fused, 4))
+            # Atomic snapshot commit & condition broadcast (eliminates torn reads across worker threads)
+            with self._data_cond:
+                self.current_spot = spot_val
+                self.last_chain_data = primary_chain
+                self.active_chains = chains
+                if self.initial_spot == 0 and spot_val > 0:
+                    self.initial_spot = spot_val
+                if self.session_open_spot <= 0 and spot_val > 0:
+                    self.session_open_spot = spot_val
+                if self.session_high_spot <= 0 or spot_val > self.session_high_spot:
+                    self.session_high_spot = spot_val
+                if self.session_low_spot <= 0 or spot_val < self.session_low_spot:
+                    self.session_low_spot = spot_val
+
+                if spot_val > 0:
+                    self.session_spot_sum += spot_val
+                    self.session_spot_count += 1
+                    self.session_vwap = round(self.session_spot_sum / self.session_spot_count, 2)
+                    self.spot_history.append((time.time(), spot_val))
+                    if len(self.spot_history) >= 5:
+                        entries = list(self.spot_history)[-60:]
+                        live_rets = []
+                        live_dts = []
+                        for i in range(1, len(entries)):
+                            t0, p0 = entries[i - 1]
+                            t1, p1 = entries[i]
+                            dt_s = t1 - t0
+                            if 0.2 <= dt_s <= 30.0 and p0 > 0 and p1 > 0:
+                                live_rets.append(math.log(p1 / p0))
+                                live_dts.append(dt_s)
+                        if len(live_rets) >= 15 and np.std(live_rets) > 0:
+                            mean_dt = max(1.0, float(np.mean(live_dts)))
+                            periods_per_year = (252.0 * 375.0 * 60.0) / mean_dt
+                            c_vol = float(np.std(live_rets) * math.sqrt(periods_per_year))
+                            if 0.04 <= c_vol <= 0.60:
+                                calc_tick_vol = round(c_vol, 4)
+
+                self.tick_vol = calc_tick_vol
+                self.atm_strike = calc_atm_strike
+                self.atm_iv = calc_atm_iv
+                self.implied_r = calc_r
+                self.forward_price = calc_fwd
+                self.current_ttm = ttm_val
+
+                fused = (0.65 * self.intraday_vol) + (0.35 * self.daily_vol)
+                if calc_tick_vol and abs(calc_tick_vol - calc_atm_iv) < 0.15:
+                    fused = 0.90 * fused + 0.10 * calc_tick_vol
+                self.egarch_vol = float(round(fused, 4))
+
+                self.latest_chains = chains
+                self.feed_seq += 1
+                self.latest_snapshot = {
+                    "seq": self.feed_seq,
+                    "chains": chains,
+                    "primary_chain": primary_chain,
+                    "spot": spot_val,
+                    "implied_r": calc_r,
+                    "dividend_yield": self.dividend_yield,
+                    "forward_price": calc_fwd,
+                    "atm_strike": calc_atm_strike,
+                    "atm_iv": calc_atm_iv,
+                    "egarch_vol": self.egarch_vol,
+                    "tick_vol": calc_tick_vol,
+                    "ttm": ttm_val,
+                    "vwap": self.session_vwap,
+                    "drift_5m": self.spot_drift_5m,
+                    "drift_15m": self.spot_drift_15m,
+                    "trend_regime": self.trend_regime,
+                    "macro_session_bias": self.macro_session_bias,
+                }
+                self._new_data_event.set()
+                self._data_cond.notify_all()
 
             return chains
         except Exception as e:
             self.log(f"⚠️ Error fetching market data: {e}")
             return None
 
-    def scan_and_execute_trades(self, chains_data: list[dict] | dict):
-        """Scan active option chains across multiple maturities for high-conviction mispricings and execute paper trades."""
+    def scan_and_execute_trades(self, chains_data: list[dict] | dict, snapshot: dict | None = None):
+        """Scan active option chains across multiple maturities (lock-free compute) and commit fills atomically under trade_lock."""
         now_dt = datetime.now()
         if not self.no_eod_squareoff:
-            # Strictly enforce market entry window: 09:20 to 14:45 IST (2:45 PM)
-            # Do NOT open new trades after 14:45 IST so existing positions have at least 40 mins to mature before 15:25 EOD!
-            if (now_dt.hour == 14 and now_dt.minute >= 45) or (now_dt.hour >= 15) or (now_dt.hour < 9 or (now_dt.hour == 9 and now_dt.minute < 20)):
+            # Strictly enforce productive entry window: 09:20 to 14:15 IST (saves afternoon chop & EOD gamma)
+            if (now_dt.hour == 14 and now_dt.minute >= 15) or (now_dt.hour >= 15) or (now_dt.hour < 9 or (now_dt.hour == 9 and now_dt.minute < 20)):
                 return
 
         today_str = now_dt.strftime("%Y-%m-%d")
-        today_closed = sum(1 for t in self.closed_trades if str(t.get("entry_timestamp", "")).startswith(today_str))
-
-        # Dynamic Ceiling 1: Profit Target Reached on Total Trading Margin (+0.50% = ₹10,000)
-        # Once target profit is captured, freeze new entries to lock in daily earnings and preserve capital!
-        if self.today_net_pnl >= self.target_profit_amount:
-            if not getattr(self, "_target_profit_logged", False):
-                self.log(
-                    f"🎯 [DAILY PROFIT TARGET REACHED] Net Realized P&L {format_inr(self.today_net_pnl, include_sign=True)} "
-                    f"hit +{self.target_margin_roi:.2f}% target on trading margin ({format_inr(self.target_profit_amount)}). "
-                    f"Freezing new entries to preserve capital!"
-                )
-                self._target_profit_logged = True
-            return
-
-        # Dynamic Ceiling 2: Maximum Daily Closed Trades Safety Ceiling (e.g. 30 trades)
-        if today_closed >= self.max_daily_closed_trades:
-            if not getattr(self, "_trade_ceiling_logged", False):
-                self.log(
-                    f"🛑 [TRADE CEILING REACHED] Completed {today_closed}/{self.max_daily_closed_trades} closed trades for today. "
-                    f"Halting new entries to prevent overtrading."
-                )
-                self._trade_ceiling_logged = True
-            return
-
-        # Daily Loss Circuit Breaker: Halt new trades if daily net loss hits capital protection threshold
-        if self.today_net_pnl <= -self.max_daily_loss:
-            if not getattr(self, "_circuit_breaker_logged", False):
-                self.log(
-                    f"🛑 [DAILY LOSS CIRCUIT BREAKER] Today's Net P&L ({format_inr(self.today_net_pnl, include_sign=True)}) "
-                    f"breached max daily loss threshold ({format_inr(-self.max_daily_loss)}). "
-                    f"Halting all new trade entries for capital preservation."
-                )
-                self._circuit_breaker_logged = True
-            return
-
-        # Execution Pacing Guard: Ensure at least 25 seconds between consecutive trade fills to prevent burst stacking
         now_epoch = time.time()
-        if (now_epoch - getattr(self, "last_trade_entry_epoch", 0.0)) < 25.0:
-            return
 
-        if len(self.positions) >= self.max_positions or self.free_margin < 2000.0:
-            return
+        # Quick pre-flight check under trade_lock before computing option chain candidates
+        with self.trade_lock:
+            today_closed = sum(1 for t in self.closed_trades if str(t.get("entry_timestamp", "")).startswith(today_str))
+            if self.today_net_pnl >= self.target_profit_amount:
+                if not getattr(self, "_target_profit_logged", False):
+                    self.log(
+                        f"🎯 [DAILY PROFIT TARGET REACHED] Net Realized P&L {format_inr(self.today_net_pnl, include_sign=True)} "
+                        f"hit +{self.target_margin_roi:.2f}% target on trading margin ({format_inr(self.target_profit_amount)}). "
+                        f"Freezing new entries to preserve capital!"
+                    )
+                    self._target_profit_logged = True
+                return
+            if today_closed >= self.max_daily_closed_trades:
+                if not getattr(self, "_trade_ceiling_logged", False):
+                    self.log(
+                        f"🛑 [TRADE CEILING REACHED] Completed {today_closed}/{self.max_daily_closed_trades} closed trades for today. "
+                        f"Halting new entries to prevent overtrading."
+                    )
+                    self._trade_ceiling_logged = True
+                return
+            if self.today_net_pnl <= -self.max_daily_loss:
+                if not getattr(self, "_circuit_breaker_logged", False):
+                    self.log(
+                        f"🛑 [DAILY LOSS CIRCUIT BREAKER] Today's Net P&L ({format_inr(self.today_net_pnl, include_sign=True)}) "
+                        f"breached max daily loss threshold ({format_inr(-self.max_daily_loss)}). "
+                        f"Halting all new trade entries for capital preservation."
+                    )
+                    self._circuit_breaker_logged = True
+                return
+            if (now_epoch - getattr(self, "last_trade_entry_epoch", 0.0)) < 45.0:
+                return
+            if getattr(self, "last_vol_update", 0.0) <= 0.0:
+                return
+            if len(self.positions) >= self.max_positions or self.free_margin < 2000.0:
+                return
 
         chains_list = chains_data if isinstance(chains_data, list) else [chains_data]
-        spot = self.current_spot
-        r = self.implied_r
-        q = self.dividend_yield
+        snap = snapshot or {}
+        spot = float(snap.get("spot") or self.current_spot)
+        r = float(snap.get("implied_r") or self.implied_r)
+        q = float(snap.get("dividend_yield") or self.dividend_yield)
+        egarch_v = float(snap.get("egarch_vol") or self.egarch_vol)
+        atm_iv_v = float(snap.get("atm_iv") or self.atm_iv)
 
+        # Phase 1: Pure CPU Evaluation OUTSIDE trade_lock (single-thread fast loop avoids 16-thread spawn/GIL churn)
         candidates = []
-        eval_tasks = []
         for idx, ch in enumerate(chains_list):
             is_front_expiry = (idx == 0)
             ch_list = ch.get("chain", [])
             exp_date = ch.get("expiry_date", "")
             ch_ttm = calculate_ttm_years(exp_date)
+            ch_r = float(ch.get("implied_r")) if ch.get("implied_r") is not None else r
 
             for item in ch_list:
                 strike = item.get("strike", 0.0)
@@ -1168,11 +1475,13 @@ class LiveQuantPaperTrader:
                         continue
 
                     ltp = opt["ltp"]
-                    iv = opt.get("iv", self.atm_iv)
+                    iv = opt.get("iv", atm_iv_v)
                     raw_b = opt.get("bid")
                     raw_a = opt.get("ask")
                     bid = float(raw_b) if (raw_b is not None and float(raw_b) > 0) else ltp * 0.995
                     ask = float(raw_a) if (raw_a is not None and float(raw_a) > 0) else ltp * 1.005
+                    if bid <= 0 or ask <= 0 or bid > (ask * 1.001):
+                        continue
 
                     # Liquidity check: ensure bid-ask spread is tight enough for edge capture
                     spread_ratio = (ask - bid) / ltp if ltp > 0 else 1.0
@@ -1181,332 +1490,394 @@ class LiveQuantPaperTrader:
                     if not is_front_expiry and spread_ratio > 0.075:
                         continue
 
-                    eval_tasks.append((
+                    cand = _evaluate_single_option_candidate((
                         strike, opt_type, ltp, bid, ask, iv,
-                        ch_list, spot, ch_ttm, r, q, self.egarch_vol, self.atm_iv,
+                        ch_list, spot, ch_ttm, ch_r, q, egarch_v, atm_iv_v,
                         self.min_surface_peers, self.min_mscore, self.max_entry_dev_pct,
                         exp_date, is_front_expiry
                     ))
-
-        if eval_tasks:
-            workers = min(16, max(4, (os.cpu_count() or 4) * 2))
-            with ThreadPoolExecutor(max_workers=workers) as executor:
-                for cand in executor.map(_evaluate_single_option_candidate, eval_tasks):
                     if cand is not None:
                         candidates.append(cand)
 
-        existing_counts = {}
-        for p in self.positions:
-            k = (p["strike"], p.get("type", p.get("option_type", "call")), p.get("expiry", ""))
-            existing_counts[k] = existing_counts.get(k, 0) + 1
+        if not candidates:
+            return
 
-        used_contracts = set()
+        # Phase 2: Atomic Decision & Commit INSIDE trade_lock (eliminates entry/exit positions race)
+        with self.trade_lock:
+            now_epoch = time.time()
+            today_closed_lock = sum(1 for t in self.closed_trades if str(t.get("entry_timestamp", "")).startswith(today_str))
+            if (
+                self.today_net_pnl >= self.target_profit_amount
+                or self.today_net_pnl <= -self.max_daily_loss
+                or today_closed_lock >= self.max_daily_closed_trades
+                or (now_epoch - getattr(self, "last_trade_entry_epoch", 0.0)) < 45.0
+                or len(self.positions) >= self.max_positions
+                or self.free_margin < 2000.0
+            ):
+                return
 
-        def _create_pos_record(cand, side, strategy_name, pair_id_str, target_p, stop_p, cat_p, d_tp, d_sl):
-            cand_b = float(cand.get("bid") or 0.0)
-            cand_a = float(cand.get("ask") or 0.0)
-            cand_ltp = float(cand.get("ltp") or 0.0)
+            existing_counts = {}
+            used_contracts = set()
+            for p in self.positions:
+                k = (p["strike"], p.get("type", p.get("option_type", "call")), p.get("expiry", ""))
+                existing_counts[k] = existing_counts.get(k, 0) + 1
+                used_contracts.add(k)
 
-            # Smart Competitive Quant Execution:
-            # Eliminates retail spread penalty by filling at competitive touch / LTP bounded by quote book
-            if cand_b > 0 and cand_a > 0 and (cand_b <= cand_ltp <= cand_a):
-                exec_p = cand_ltp
-            elif cand_b > 0 and cand_a > 0:
-                exec_p = round((cand_b + cand_a) / 2.0, 2)
-            else:
-                exec_p = cand_a if side == "BUY" else cand_b
+            def _resolve_entry_price(cand: dict, side: str) -> float:
+                cand_b = float(cand.get("bid") or 0.0)
+                cand_a = float(cand.get("ask") or 0.0)
+                cand_ltp = float(cand.get("ltp") or 0.0)
+                if cand_b > 0 and cand_a > 0 and (cand_b <= cand_ltp <= cand_a):
+                    raw_p = cand_ltp
+                elif cand_b > 0 and cand_a > 0:
+                    raw_p = (cand_b + cand_a) / 2.0
+                else:
+                    raw_p = cand_a if side == "BUY" else cand_b
+                return round(float(raw_p), 2)
 
-            exec_p = round(float(exec_p), 2)
-            fair_p = cand["fair_price"]
-            stt = 0.0 if side == "BUY" else (exec_p * self.trade_qty * 0.00125)
-            exch = (exec_p * self.trade_qty * 0.00053)
-            gst = (20.0 + exch) * 0.18
-            fric = round(20.0 + stt + exch + gst, 2)
-            edge = round(abs(exec_p - fair_p) * self.trade_qty, 2)
-            gap = round(abs(exec_p - fair_p), 2)
-            req_margin = self.calculate_trade_margin(side, exec_p, spot, self.trade_qty)
-            self.trade_counter += 1
-            return {
-                "trade_id": f"TRD-{self.trade_counter:03d}",
-                "pair_id": pair_id_str,
-                "strategy": strategy_name,
-                "instrument": f"NIFTY {int(cand['strike'])} {cand['type'].upper()} ({cand['expiry']})",
-                "strike": cand["strike"],
-                "type": cand["type"],
-                "expiry": cand["expiry"],
-                "side": side,
-                "qty": self.trade_qty,
-                "entry_price": round(exec_p, 2),
-                "current_price": round(exec_p, 2),
-                "target_price": target_p,
-                "stop_price": stop_p,
-                "catastrophic_stop": cat_p,
-                "dynamic_tp_pct": d_tp,
-                "dynamic_sl_pct": d_sl,
-                "stop_breach_count": 0,
-                "spike_shield_active": False,
-                "dist_to_target": round(abs(exec_p - target_p), 2),
-                "target_hit": False,
-                "entry_fair": round(fair_p, 2),
-                "entry_model_vol": round(cand.get("model_vol", self.egarch_vol), 4),
-                "entry_surface_peer_count": cand.get("surface_peer_count", 0),
-                "entry_spot": round(spot, 2),
-                "entry_mscore": round(cand.get("m_score", 0.0), 2),
-                "entry_dev_pct": round(cand.get("dev_pct", 0.0), 2),
-                "theoretical_edge": edge,
-                "current_fair": round(fair_p, 2),
-                "mispricing_gap": gap,
-                "convergence_pct": 0.0,
-                "pair_delta": round(cand["delta"], 2),
-                "entry_time": datetime.now().strftime("%H:%M:%S"),
-                "entry_timestamp": datetime.now().isoformat(),
-                "entry_epoch": time.time(),
-                "delta": cand["delta"],
-                "theta": cand["theta"],
-                "vega": cand["vega"],
-                "allocated_margin": req_margin,
-                "entry_friction": fric,
-                "incurred_friction": fric,
-                "estimated_close_cost": 0.0,
-                "friction_cost": fric,
-                "gross_pnl": 0.0,
-                "net_pnl": -fric,
-                "unrealized_pnl": -fric,
-                "return_pct": 0.0,
-                "converged": False,
-                "holding_seconds": 0.0,
-                "status": "OPEN"
-            }
+            def _dispatch_entry_hook(cand: dict, side: str, init_price: float, init_qty: int) -> tuple[bool, float, int, str | None]:
+                hook = getattr(self, "on_entry_signal", None)
+                if not callable(hook):
+                    return True, init_price, init_qty, None
+                try:
+                    resp = hook({
+                        "symbol": self.symbol,
+                        "strike": float(cand["strike"]),
+                        "option_type": str(cand["type"]).upper(),
+                        "expiry": str(cand["expiry"]),
+                        "side": side.upper(),
+                        "qty": int(init_qty),
+                        "limit_price": float(init_price),
+                        "bid": float(cand.get("bid") or 0.0),
+                        "ask": float(cand.get("ask") or 0.0),
+                        "ltp": float(cand.get("ltp") or 0.0),
+                        "fair_price": float(cand["fair_price"]),
+                        "m_score": float(cand.get("m_score", 0.0)),
+                        "dev_pct": float(cand.get("dev_pct", 0.0)),
+                        "spot": float(spot),
+                    })
+                    if isinstance(resp, dict):
+                        status = str(resp.get("status", "")).upper()
+                        if status in ("REJECTED", "FAILED", "CANCELLED"):
+                            self.log(f"⚠️ [EXECUTION REJECTED] {side} {cand['strike']} {cand['type']} rejected by OMS hook: {resp.get('reason', status)}")
+                            return False, init_price, init_qty, None
+                        fill_p = float(resp.get("filled_price") or init_price)
+                        fill_q = int(resp.get("filled_qty") or init_qty)
+                        oid = resp.get("broker_order_id")
+                        return True, round(fill_p, 2), max(1, fill_q), str(oid) if oid else None
+                except Exception as hook_err:
+                    self.log(f"⚠️ [EXECUTION HOOK ERROR] {side} {cand['strike']} {cand['type']}: {hook_err}")
+                    return False, init_price, init_qty, None
+                return True, init_price, init_qty, None
 
-        # Count current active short and long positions to prevent single-side capacity starvation
-        current_shorts = sum(1 for p in self.positions if p["side"] == "SELL")
-        current_longs = sum(1 for p in self.positions if p["side"] == "BUY")
-        spot_drift_15 = self.spot_drift_15m
-        spot_drift_5 = self.spot_drift_5m
-        regime = self.trend_regime
-        vwap = self.session_vwap if self.session_vwap > 0 else spot
+            def _create_pos_record(cand, side, strategy_name, pair_id_str, target_p, stop_p, cat_p, d_tp, d_sl, order_qty: int | None = None, actual_price: float | None = None, broker_order_id: str | None = None):
+                use_qty = order_qty if order_qty is not None else self.trade_qty
+                exec_p = round(float(actual_price if actual_price is not None else _resolve_entry_price(cand, side)), 2)
+                fair_p = cand["fair_price"]
+                entry_date_str = datetime.now().strftime("%Y-%m-%d")
+                fric_bd = IndianDerivativesCostEngine.calculate_order_friction(
+                    trade_date=entry_date_str, price=exec_p, qty=use_qty, side=side.upper()
+                )
+                fric = float(fric_bd.total_friction)
+                edge = round(abs(exec_p - fair_p) * use_qty, 2)
+                gap = round(abs(exec_p - fair_p), 2)
+                req_margin = self.calculate_trade_margin(side, exec_p, spot, use_qty)
+                self.trade_counter += 1
+                rec = {
+                    "trade_id": f"TRD-{self.trade_counter:03d}",
+                    "pair_id": pair_id_str,
+                    "strategy": strategy_name,
+                    "instrument": f"NIFTY {int(cand['strike'])} {cand['type'].upper()} ({cand['expiry']})",
+                    "strike": cand["strike"],
+                    "type": cand["type"],
+                    "expiry": cand["expiry"],
+                    "side": side,
+                    "qty": use_qty,
+                    "entry_price": round(exec_p, 2),
+                    "current_price": round(exec_p, 2),
+                    "target_price": target_p,
+                    "stop_price": stop_p,
+                    "catastrophic_stop": cat_p,
+                    "dynamic_tp_pct": d_tp,
+                    "dynamic_sl_pct": d_sl,
+                    "stop_breach_count": 0,
+                    "spike_shield_active": False,
+                    "dist_to_target": round(abs(exec_p - target_p), 2),
+                    "target_hit": False,
+                    "entry_fair": round(fair_p, 2),
+                    "entry_model_vol": round(cand.get("model_vol", egarch_v), 4),
+                    "entry_surface_peer_count": cand.get("surface_peer_count", 0),
+                    "entry_spot": round(spot, 2),
+                    "entry_mscore": round(cand.get("m_score", 0.0), 2),
+                    "entry_dev_pct": round(cand.get("dev_pct", 0.0), 2),
+                    "theoretical_edge": edge,
+                    "current_fair": round(fair_p, 2),
+                    "mispricing_gap": gap,
+                    "convergence_pct": 0.0,
+                    "pair_delta": round(cand["delta"], 2),
+                    "entry_time": datetime.now().strftime("%H:%M:%S"),
+                    "entry_timestamp": datetime.now().isoformat(),
+                    "entry_epoch": time.time(),
+                    "delta": cand["delta"],
+                    "theta": cand["theta"],
+                    "vega": cand["vega"],
+                    "allocated_margin": req_margin,
+                    "entry_friction": fric,
+                    "incurred_friction": fric,
+                    "estimated_close_cost": 0.0,
+                    "friction_cost": fric,
+                    "gross_pnl": 0.0,
+                    "net_pnl": -fric,
+                    "unrealized_pnl": -fric,
+                    "return_pct": 0.0,
+                    "converged": False,
+                    "holding_seconds": 0.0,
+                    "status": "OPEN",
+                }
+                if broker_order_id:
+                    rec["broker_order_id"] = broker_order_id
+                return rec
 
-        # Track active strikes to enforce de-clustering and prevent correlated strike stacking
-        active_short_call_strikes = [p["strike"] for p in self.positions if p["side"] == "SELL" and p["type"].lower() == "call"]
-        active_short_put_strikes = [p["strike"] for p in self.positions if p["side"] == "SELL" and p["type"].lower() == "put"]
-        active_long_call_strikes = [p["strike"] for p in self.positions if p["side"] == "BUY" and p["type"].lower() == "call"]
-        active_long_put_strikes = [p["strike"] for p in self.positions if p["side"] == "BUY" and p["type"].lower() == "put"]
+            current_shorts = sum(1 for p in self.positions if p["side"] == "SELL")
+            current_longs = sum(1 for p in self.positions if p["side"] == "BUY")
+            spot_drift_15 = float(snap.get("drift_15m") if "drift_15m" in snap else self.spot_drift_15m)
+            spot_drift_5 = float(snap.get("drift_5m") if "drift_5m" in snap else self.spot_drift_5m)
+            regime = snap.get("trend_regime") or self.trend_regime
+            macro_bias = snap.get("macro_session_bias") or self.macro_session_bias
+            vwap_s = float(snap.get("vwap") or self.session_vwap)
+            vwap = vwap_s if vwap_s > 0 else spot
+            tick_v = float(snap.get("tick_vol") or self.tick_vol)
 
-        # STRATEGY 1: OUTRIGHT OVERVALUED SHORT ARBITRAGE (SELL Rich Premium)
-        # Gated by Margin Capacity, Anti-Clustering Shield, and Trend Momentum Guard
-        if len(self.positions) < self.max_positions and current_shorts < self.max_short_positions and self.free_margin >= 175000.0:
-            overpriced_cands = [
-                c for c in candidates
-                if c["bid"] >= 38.0 and c["bid"] <= 260.0
-                and 0.10 <= abs(c.get("delta", 0.5)) <= 0.38
-                and c["dev_pct"] >= 2.0
-                and (c["m_score"] >= self.min_mscore or c["dev_pct"] >= 3.5 or (c["iv"] - c.get("model_vol", self.egarch_vol)) >= 0.008)
-                and (c["strike"], c["type"], c["expiry"]) not in used_contracts
-                and not self.is_strike_in_cooldown(c["strike"], c["type"], c["expiry"])
-                and existing_counts.get((c["strike"], c["type"], c["expiry"]), 0) < self.max_contract_positions
-                and is_fee_viable_candidate(c, "SELL", self.trade_qty)
-            ]
-            overpriced_cands.sort(
-                key=lambda item: (1 if item["is_front_expiry"] else 0, item["dev_pct"] * 0.5 + item["m_score"] * 5.0),
-                reverse=True
-            )
+            active_short_call_strikes = [p["strike"] for p in self.positions if p["side"] == "SELL" and p["type"].lower() == "call"]
+            active_short_put_strikes = [p["strike"] for p in self.positions if p["side"] == "SELL" and p["type"].lower() == "put"]
+            active_long_call_strikes = [p["strike"] for p in self.positions if p["side"] == "BUY" and p["type"].lower() == "call"]
+            active_long_put_strikes = [p["strike"] for p in self.positions if p["side"] == "BUY" and p["type"].lower() == "put"]
 
-            for c_sell in overpriced_cands:
-                if len(self.positions) >= self.max_positions or current_shorts >= self.max_short_positions:
-                    break
+            # STRATEGY 1: OUTRIGHT OVERVALUED SHORT ARBITRAGE (SELL Rich Premium ONLY in Front Expiry ₹45–₹95)
+            if len(self.positions) < self.max_positions and current_shorts < self.max_short_positions and self.free_margin >= 175000.0:
+                overpriced_cands = [
+                    c for c in candidates
+                    if c["is_front_expiry"]
+                    and 45.0 <= c["bid"] <= 95.0
+                    and 0.10 <= abs(c.get("delta", 0.5)) <= 0.36
+                    and c["dev_pct"] >= 6.5
+                    and (c["m_score"] >= max(1.30, self.min_mscore) or c["dev_pct"] >= 8.0)
+                    and (c["strike"], c["type"], c["expiry"]) not in used_contracts
+                    and not self.is_strike_in_cooldown(c["strike"], c["type"], c["expiry"])
+                    and existing_counts.get((c["strike"], c["type"], c["expiry"]), 0) < self.max_contract_positions
+                    and is_fee_viable_candidate(c, "SELL", self.trade_qty)
+                ]
+                overpriced_cands.sort(
+                    key=lambda item: item["dev_pct"] * 0.5 + item["m_score"] * 5.0,
+                    reverse=True
+                )
 
-                cand_type = c_sell["type"].lower()
-                cand_delta = abs(c_sell.get("delta", 0.25))
+                for c_sell in overpriced_cands:
+                    if len(self.positions) >= self.max_positions or current_shorts >= self.max_short_positions:
+                        break
 
-                # Trend Regime, Macro Bias & Delta Shield for Short Selling:
-                if cand_type == "call":
-                    # Cap concurrent short calls to max 2 to prevent directional clustering
-                    if len(active_short_call_strikes) >= 2:
-                        continue
-                    # Directional Stop Cooldown: After a short call loss, wait 180s (3m) before selling calls again
-                    if (now_epoch - getattr(self, "last_short_call_stop_epoch", 0.0)) < 180.0:
-                        continue
-                    # 1. Macro Bias Gate: Never sell calls in a macro bullish session
-                    if self.macro_session_bias == "MACRO_BULLISH":
-                        continue
-                    # 2. Local VWAP Level: Do not sell calls if spot is trading heavily above VWAP
-                    if spot > (vwap - 2.0):
-                        continue
-                    # 3. Momentum Drift: Never sell calls if multi-timeframe drift is upward
-                    if regime in ("STRONG_BULLISH", "BULLISH") or spot_drift_15 > 0.0 or spot_drift_5 > 0.0:
-                        continue
-                    # 4. Portfolio Net Delta Bound: Adding short call adds negative delta
-                    if (self.net_portfolio_delta - cand_delta) < -1.10:
-                        continue
-                    # 5. Anti-Clustering Shield: Maintain at least 100 strike point separation between short calls
-                    if any(abs(c_sell["strike"] - s) < 100 for s in active_short_call_strikes):
-                        continue
+                    cand_type = c_sell["type"].lower()
+                    cand_delta = abs(c_sell.get("delta", 0.25))
 
-                elif cand_type == "put":
-                    # Cap concurrent short puts to max 2 to prevent directional clustering
-                    if len(active_short_put_strikes) >= 2:
-                        continue
-                    # Directional Stop Cooldown: After a short put loss, wait 180s (3m) before selling puts again
-                    if (now_epoch - getattr(self, "last_short_put_stop_epoch", 0.0)) < 180.0:
-                        continue
-                    # 1. Macro Bias Gate: Never sell puts in a macro bearish session
-                    if self.macro_session_bias == "MACRO_BEARISH":
-                        continue
-                    # 2. Time-of-Day Gate: In afternoon (>= 12:00 IST), only allow short puts if market is decisively MACRO_BULLISH, spot >= VWAP + 5, and drift is positive
-                    if now_dt.hour >= 12:
-                        if self.macro_session_bias != "MACRO_BULLISH" or spot < (vwap + 5.0) or spot_drift_15 < 0.0:
+                    if cand_type == "call":
+                        if now_dt.hour == 9 and now_dt.minute < 25 and not self.no_eod_squareoff:
                             continue
-                    # 3. Local VWAP Level: Must be safely above VWAP by at least +2 pts (reject if at or below VWAP)
-                    if spot < (vwap + 2.0):
-                        continue
-                    # 4. Momentum Drift: Never sell puts if 15m or 5m momentum is negative or falling
-                    if regime in ("STRONG_BEARISH", "BEARISH") or spot_drift_15 < 0.0 or spot_drift_5 < 0.0:
-                        continue
-                    # 5. Higher Conviction Hurdle: Shorting puts carries asymmetric vega penalty; require M-Score >= 1.40 or Dev >= 6.0%
-                    if c_sell["m_score"] < 1.40 and c_sell["dev_pct"] < 6.0:
-                        continue
-                    # 6. Portfolio Net Delta Bound: Adding short put adds positive delta
-                    if (self.net_portfolio_delta + cand_delta) > 0.85:
-                        continue
-                    # 7. Anti-Clustering Shield: Maintain at least 100 strike point separation between short puts
-                    if any(abs(c_sell["strike"] - s) < 100 for s in active_short_put_strikes):
-                        continue
+                        if len(active_short_call_strikes) >= 2:
+                            continue
+                        if (now_epoch - getattr(self, "last_short_call_stop_epoch", 0.0)) < 180.0:
+                            continue
+                        if macro_bias == "MACRO_BULLISH":
+                            is_intraday_breakdown = (spot <= (vwap - 3.0)) and (spot_drift_5 <= -4.0)
+                            if not is_intraday_breakdown:
+                                continue
+                        if spot > (vwap + 3.0):
+                            continue
+                        if regime == "STRONG_BULLISH" or spot_drift_5 >= 3.0 or (spot_drift_15 > 5.0 and spot_drift_5 > 0.0):
+                            continue
+                        if c_sell["m_score"] < 1.30 or c_sell["dev_pct"] < 7.0:
+                            continue
+                        short_call_delta_impact = cand_delta * (self.trade_qty / self.lot_size)
+                        if (self.net_portfolio_delta - short_call_delta_impact) < -1.50:
+                            continue
+                        if any(abs(c_sell["strike"] - s) < 100 for s in active_short_call_strikes):
+                            continue
 
-                exec_price = c_sell["bid"]
-                req_margin = self.calculate_trade_margin("SELL", exec_price, spot, self.trade_qty)
-                if (self.used_margin + req_margin) > (self.total_capital * self.max_margin_utilization):
+                    elif cand_type == "put":
+                        if len(active_short_put_strikes) >= 2:
+                            continue
+                        if (now_epoch - getattr(self, "last_short_put_stop_epoch", 0.0)) < 180.0:
+                            continue
+                        if macro_bias == "MACRO_BEARISH":
+                            is_intraday_breakout = (spot >= (vwap + 3.0)) and (spot_drift_5 >= 4.0)
+                            if not is_intraday_breakout:
+                                continue
+                        if now_dt.hour >= 12:
+                            if macro_bias == "MACRO_BEARISH" or spot < (vwap - 1.0) or spot_drift_5 < 0.0:
+                                continue
+                        if spot < (vwap - 3.0):
+                            continue
+                        if regime == "STRONG_BEARISH" or spot_drift_5 <= -3.0 or (spot_drift_15 < -5.0 and spot_drift_5 < 0.0):
+                            continue
+                        if c_sell["m_score"] < 1.30 or c_sell["dev_pct"] < 6.5:
+                            continue
+                        short_put_delta_impact = cand_delta * (self.trade_qty / self.lot_size)
+                        if (self.net_portfolio_delta + short_put_delta_impact) > +1.50:
+                            continue
+                        if any(abs(c_sell["strike"] - s) < 100 for s in active_short_put_strikes):
+                            continue
+
+                    exec_price = _resolve_entry_price(c_sell, "SELL")
+                    req_margin = self.calculate_trade_margin("SELL", exec_price, spot, self.trade_qty)
+                    if (self.used_margin + req_margin) > (self.total_capital * self.max_margin_utilization):
+                        break
+                    if (self.used_short_margin + req_margin) > self.max_short_margin:
+                        break
+
+                    ok_fill, exec_price, fill_qty, broker_oid = _dispatch_entry_hook(c_sell, "SELL", exec_price, self.trade_qty)
+                    if not ok_fill:
+                        continue
+                    req_margin = self.calculate_trade_margin("SELL", exec_price, spot, fill_qty)
+
+                    target, stop, catastrophic, dyn_tp, dyn_sl, _ = calculate_dynamic_volatility_target_and_stop(
+                        exec_price, c_sell["fair_price"], "SELL",
+                        fused_vol=egarch_v, tick_vol=tick_v, regime=self.regime,
+                        delta=c_sell["delta"], theta=c_sell["theta"],
+                        base_tp_pct=self.take_profit_pct, base_sl_pct=self.stop_loss_pct
+                    )
+                    position = _create_pos_record(
+                        c_sell, "SELL", f"RV Short Overvalued ({c_sell['type'].upper()})",
+                        "ALPHA-SHORT", target, stop, catastrophic, dyn_tp, dyn_sl,
+                        order_qty=fill_qty, actual_price=exec_price, broker_order_id=broker_oid
+                    )
+                    self.positions.append(position)
+                    self._persist_trade(position)
+                    used_contracts.add((c_sell["strike"], c_sell["type"], c_sell["expiry"]))
+                    existing_counts[(c_sell["strike"], c_sell["type"], c_sell["expiry"])] = existing_counts.get((c_sell["strike"], c_sell["type"], c_sell["expiry"]), 0) + 1
+                    current_shorts += 1
+                    if c_sell["type"].lower() == "call":
+                        active_short_call_strikes.append(c_sell["strike"])
+                    else:
+                        active_short_put_strikes.append(c_sell["strike"])
+
+                    self.last_trade_entry_epoch = time.time()
+                    self.log(
+                        f"📉 [OVERPRICED SHORT FILLED] SELL NIFTY {int(c_sell['strike'])} "
+                        f"{c_sell['type'].upper()} ({c_sell['expiry']}) @ ₹{position['entry_price']:.2f} "
+                        f"(Margin ₹{req_margin:,.0f} • Fair ₹{position['entry_fair']:.2f} • Dev {c_sell['dev_pct']:+.1f}% • M-Score {c_sell['m_score']:+.2f})"
+                    )
                     break
-                if (self.used_short_margin + req_margin) > self.max_short_margin:
-                    break
 
-                target, stop, catastrophic, dyn_tp, dyn_sl, _ = calculate_dynamic_volatility_target_and_stop(
-                    exec_price, c_sell["fair_price"], "SELL",
-                    fused_vol=self.egarch_vol, tick_vol=self.tick_vol, regime=self.regime,
-                    delta=c_sell["delta"], theta=c_sell["theta"],
-                    base_tp_pct=self.take_profit_pct, base_sl_pct=self.stop_loss_pct
-                )
-                position = _create_pos_record(
-                    c_sell, "SELL", f"RV Short Overvalued ({c_sell['type'].upper()})",
-                    "ALPHA-SHORT", target, stop, catastrophic, dyn_tp, dyn_sl
-                )
-                self.positions.append(position)
-                self._persist_trade(position)
-                used_contracts.add((c_sell["strike"], c_sell["type"], c_sell["expiry"]))
-                existing_counts[(c_sell["strike"], c_sell["type"], c_sell["expiry"])] = existing_counts.get((c_sell["strike"], c_sell["type"], c_sell["expiry"]), 0) + 1
-                current_shorts += 1
-                if c_sell["type"].lower() == "call":
-                    active_short_call_strikes.append(c_sell["strike"])
-                else:
-                    active_short_put_strikes.append(c_sell["strike"])
-
-                self.last_trade_entry_epoch = time.time()
-                self.log(
-                    f"📉 [OVERPRICED SHORT FILLED] SELL NIFTY {int(c_sell['strike'])} "
-                    f"{c_sell['type'].upper()} ({c_sell['expiry']}) @ ₹{position['entry_price']:.2f} "
-                    f"(Margin ₹{req_margin:,.0f} • Fair ₹{position['entry_fair']:.2f} • Dev {c_sell['dev_pct']:+.1f}% • M-Score {c_sell['m_score']:+.2f})"
-                )
-                break  # Pace execution: enter at most 1 short position per scan cycle!
-
-        # STRATEGY 2: OUTRIGHT UNDERVALUED LONG ARBITRAGE (BUY Cheap Premium & Gamma)
-        # Gated by:
-        # 1. Strict Trend Regime: Option Buying is PROHIBITED in CHOPPY_NEUTRAL markets (Theta bleeds buyers!)
-        # 2. Bullish confirmation for CALL buying; Bearish confirmation for PUT buying
-        # 3. Delta Quality Filter: 0.20 <= |Delta| <= 0.55 (No low-gamma lotto options)
-        # 4. Anti-Clustering Shield: Max 1 long call and 1 long put, spaced >= 100 strike pts apart
-        # 5. Cap at max_long_positions = 2 and fee viability hurdle
-        if (
-            len(self.positions) < self.max_positions
-            and current_longs < self.max_long_positions
-            and self.free_margin >= 3000.0
-        ):
-            underpriced_cands = [
-                c for c in candidates
-                if c["ask"] >= 38.0 and c["ask"] <= 240.0
-                and 0.18 <= abs(c.get("delta", 0.5)) <= 0.55
-                and c["dev_pct"] <= -3.0
-                and (c["m_score"] <= -self.min_mscore or c["dev_pct"] <= -4.0 or (c["iv"] - c.get("model_vol", self.egarch_vol)) <= -0.008)
-                and (c["strike"], c["type"], c["expiry"]) not in used_contracts
-                and not self.is_strike_in_cooldown(c["strike"], c["type"], c["expiry"])
-                and existing_counts.get((c["strike"], c["type"], c["expiry"]), 0) < self.max_contract_positions
-                and is_fee_viable_candidate(c, "BUY", self.trade_qty)
-            ]
-            underpriced_cands.sort(
-                key=lambda item: (0 if not item["is_front_expiry"] else 1, item["dev_pct"] * 0.5 + item["m_score"] * 5.0)
+            # STRATEGY 2: OUTRIGHT UNDERVALUED LONG ARBITRAGE (BUY Cheap Premium strictly in Next Expiry; halted Tuesdays & after 13:15 IST)
+            buy_window_open = self.no_eod_squareoff or (
+                now_dt.weekday() != 1 and (now_dt.hour < 13 or (now_dt.hour == 13 and now_dt.minute < 15))
             )
+            has_next_expiry = len(chains_list) > 1
+            if (
+                buy_window_open
+                and len(self.positions) < self.max_positions
+                and current_longs < self.max_long_positions
+                and self.free_margin >= 3000.0
+            ):
+                def _buy_qty_for(ask_p: float) -> int:
+                    lots = max(1, self.lots_per_trade - 1) if ask_p > 80.0 else self.lots_per_trade
+                    return self.lot_size * lots
 
-            for c_buy in underpriced_cands:
-                if len(self.positions) >= self.max_positions or current_longs >= self.max_long_positions:
+                underpriced_cands = [
+                    c for c in candidates
+                    if ((not c["is_front_expiry"]) if has_next_expiry else (c["ttm"] >= 0.0045))
+                    and 40.0 <= c["ask"] <= 125.0
+                    and 0.20 <= abs(c.get("delta", 0.5)) <= 0.55
+                    and c["dev_pct"] <= -4.5
+                    and (c["m_score"] <= -self.min_mscore or (c["dev_pct"] <= -6.5 and c["m_score"] <= -0.95))
+                    and (c["strike"], c["type"], c["expiry"]) not in used_contracts
+                    and not self.is_strike_in_cooldown(c["strike"], c["type"], c["expiry"])
+                    and existing_counts.get((c["strike"], c["type"], c["expiry"]), 0) < self.max_contract_positions
+                    and is_fee_viable_candidate(c, "BUY", _buy_qty_for(c["ask"]))
+                ]
+                underpriced_cands.sort(
+                    key=lambda item: abs(item["dev_pct"]) * 0.5 + abs(item["m_score"]) * 5.0,
+                    reverse=True
+                )
+
+                for c_buy in underpriced_cands:
+                    if len(self.positions) >= self.max_positions or current_longs >= self.max_long_positions:
+                        break
+
+                    if c_buy["type"].lower() == "call":
+                        if len(active_long_call_strikes) >= 1:
+                            continue
+                        if (now_epoch - getattr(self, "last_long_call_stop_epoch", 0.0)) < 180.0:
+                            continue
+                        if macro_bias == "MACRO_BEARISH":
+                            if not (spot >= (vwap + 5.0) and spot_drift_5 >= 5.0):
+                                continue
+                        if regime == "STRONG_BEARISH" or spot_drift_5 <= -2.0:
+                            continue
+                        if not (spot >= (vwap - 3.0) or spot_drift_15 >= 3.0):
+                            continue
+
+                    if c_buy["type"].lower() == "put":
+                        if len(active_long_put_strikes) >= 1:
+                            continue
+                        if (now_epoch - getattr(self, "last_long_put_stop_epoch", 0.0)) < 180.0:
+                            continue
+                        if macro_bias == "MACRO_BULLISH":
+                            if not (spot <= (vwap - 5.0) and spot_drift_5 <= -5.0):
+                                continue
+                        if regime == "STRONG_BULLISH" or spot_drift_5 >= 2.0:
+                            continue
+                        if not (spot <= (vwap + 3.0) or spot_drift_15 <= -3.0):
+                            continue
+
+                    exec_price = _resolve_entry_price(c_buy, "BUY")
+                    buy_qty = _buy_qty_for(exec_price)
+                    req_margin = self.calculate_trade_margin("BUY", exec_price, spot, buy_qty)
+                    if (self.used_margin + req_margin) > (self.total_capital * self.max_margin_utilization):
+                        break
+                    if (self.used_long_margin + req_margin) > self.max_long_margin:
+                        break
+
+                    ok_fill, exec_price, buy_qty, broker_oid = _dispatch_entry_hook(c_buy, "BUY", exec_price, buy_qty)
+                    if not ok_fill:
+                        continue
+                    req_margin = self.calculate_trade_margin("BUY", exec_price, spot, buy_qty)
+
+                    target, stop, catastrophic, dyn_tp, dyn_sl, _ = calculate_dynamic_volatility_target_and_stop(
+                        exec_price, c_buy["fair_price"], "BUY",
+                        fused_vol=egarch_v, tick_vol=tick_v, regime=self.regime,
+                        delta=c_buy["delta"], theta=c_buy["theta"],
+                        base_tp_pct=self.take_profit_pct, base_sl_pct=self.stop_loss_pct
+                    )
+                    position = _create_pos_record(
+                        c_buy, "BUY", f"RV Long Undervalued ({c_buy['type'].upper()})",
+                        "ALPHA-LONG", target, stop, catastrophic, dyn_tp, dyn_sl,
+                        order_qty=buy_qty, actual_price=exec_price, broker_order_id=broker_oid
+                    )
+                    self.positions.append(position)
+                    self._persist_trade(position)
+                    used_contracts.add((c_buy["strike"], c_buy["type"], c_buy["expiry"]))
+                    existing_counts[(c_buy["strike"], c_buy["type"], c_buy["expiry"])] = existing_counts.get((c_buy["strike"], c_buy["type"], c_buy["expiry"]), 0) + 1
+                    current_longs += 1
+                    if c_buy["type"].lower() == "call":
+                        active_long_call_strikes.append(c_buy["strike"])
+                    else:
+                        active_long_put_strikes.append(c_buy["strike"])
+
+                    self.last_trade_entry_epoch = time.time()
+                    self.log(
+                        f"🚀 [UNDERVALUED LONG FILLED] BUY NIFTY {int(c_buy['strike'])} "
+                        f"{c_buy['type'].upper()} ({c_buy['expiry']}) @ ₹{position['entry_price']:.2f} "
+                        f"(Cost ₹{req_margin:,.0f} • Target ₹{position['target_price']:.2f} • Fair ₹{position['entry_fair']:.2f} • Dev {c_buy['dev_pct']:+.1f}% • M-Score {c_buy['m_score']:+.2f})"
+                    )
                     break
 
-                # CALL Buying: Requires non-bearish session and positive intraday drift/traction
-                if c_buy["type"].lower() == "call":
-                    if len(active_long_call_strikes) >= 1:
-                        continue
-                    if (now_epoch - getattr(self, "last_long_call_stop_epoch", 0.0)) < 180.0:
-                        continue
-                    if self.macro_session_bias == "MACRO_BEARISH" or regime == "STRONG_BEARISH" or spot_drift_5 <= -2.0:
-                        continue
-                    if not (spot >= (vwap - 3.0) or spot_drift_15 >= 3.0):
-                        continue
-                    # Anti-Clustering: Must be at least 100 strike points away
-                    if any(abs(c_buy["strike"] - s) < 100 for s in active_long_call_strikes):
-                        continue
-
-                # PUT Buying: Requires non-bullish session and negative intraday drift/traction
-                if c_buy["type"].lower() == "put":
-                    if len(active_long_put_strikes) >= 1:
-                        continue
-                    if (now_epoch - getattr(self, "last_long_put_stop_epoch", 0.0)) < 180.0:
-                        continue
-                    if self.macro_session_bias == "MACRO_BULLISH" or regime == "STRONG_BULLISH" or spot_drift_5 >= 2.0:
-                        continue
-                    if not (spot <= (vwap + 3.0) or spot_drift_15 <= -3.0):
-                        continue
-                    # Anti-Clustering: Must be at least 100 strike points away
-                    if any(abs(c_buy["strike"] - s) < 100 for s in active_long_put_strikes):
-                        continue
-
-                exec_price = c_buy["ask"]
-                req_margin = self.calculate_trade_margin("BUY", exec_price, spot, self.trade_qty)
-                if (self.used_margin + req_margin) > (self.total_capital * self.max_margin_utilization):
-                    break
-                if (self.used_long_margin + req_margin) > self.max_long_margin:
-                    break
-
-                target, stop, catastrophic, dyn_tp, dyn_sl, _ = calculate_dynamic_volatility_target_and_stop(
-                    exec_price, c_buy["fair_price"], "BUY",
-                    fused_vol=self.egarch_vol, tick_vol=self.tick_vol, regime=self.regime,
-                    delta=c_buy["delta"], theta=c_buy["theta"],
-                    base_tp_pct=self.take_profit_pct, base_sl_pct=self.stop_loss_pct
-                )
-                position = _create_pos_record(
-                    c_buy, "BUY", f"RV Long Undervalued ({c_buy['type'].upper()})",
-                    "ALPHA-LONG", target, stop, catastrophic, dyn_tp, dyn_sl
-                )
-                self.positions.append(position)
-                self._persist_trade(position)
-                used_contracts.add((c_buy["strike"], c_buy["type"], c_buy["expiry"]))
-                existing_counts[(c_buy["strike"], c_buy["type"], c_buy["expiry"])] = existing_counts.get((c_buy["strike"], c_buy["type"], c_buy["expiry"]), 0) + 1
-                current_longs += 1
-                if c_buy["type"].lower() == "call":
-                    active_long_call_strikes.append(c_buy["strike"])
-                else:
-                    active_long_put_strikes.append(c_buy["strike"])
-
-                self.last_trade_entry_epoch = time.time()
-                self.log(
-                    f"🚀 [UNDERVALUED LONG FILLED] BUY NIFTY {int(c_buy['strike'])} "
-                    f"{c_buy['type'].upper()} ({c_buy['expiry']}) @ ₹{position['entry_price']:.2f} "
-                    f"(Cost ₹{req_margin:,.0f} • Target ₹{position['target_price']:.2f} • Fair ₹{position['entry_fair']:.2f} • Dev {c_buy['dev_pct']:+.1f}% • M-Score {c_buy['m_score']:+.2f})"
-                )
-                break  # Pace execution: enter at most 1 long position per scan cycle!
-
-    def update_open_positions(self, chains_data: list[dict] | dict):
+    def update_open_positions(self, chains_data: list[dict] | dict, snapshot: dict | None = None):
         """Update live LTPs, calculate unrealized P&L, check convergence, and enforce TP/SL across multi-expiry contracts."""
         chains_list = chains_data if isinstance(chains_data, list) else [chains_data]
-        spot = self.current_spot
-        r = self.implied_r
-        q = self.dividend_yield
+        snap = snapshot or {}
+        spot = float(snap.get("spot") or self.current_spot)
+        r = float(snap.get("implied_r") or self.implied_r)
+        q = float(snap.get("dividend_yield") or self.dividend_yield)
         now_ts = time.time()
 
         chains_map = {ch.get("expiry_date", ""): ch for ch in chains_list}
@@ -1579,31 +1950,29 @@ class LiveQuantPaperTrader:
             quote_b = float(market_quote.get("bid") or (curr_ltp * 0.995))
             quote_a = float(market_quote.get("ask") or (curr_ltp * 1.005))
 
+            today_date_str = datetime.now().strftime("%Y-%m-%d")
             if p["side"] == "BUY":
                 # Realized fill on sell: competitive near touch bounded by bid
                 exit_fill_price = round(max(quote_b, curr_ltp - 0.10), 2)
                 gross_pnl = (curr_ltp - p["entry_price"]) * p["qty"]
                 ltp_ret_pct = ((curr_ltp - p["entry_price"]) / p["entry_price"]) * 100.0
                 ret_pct = ((exit_fill_price - p["entry_price"]) / p["entry_price"]) * 100.0
-                exit_brokerage = 20.0
-                exit_stt = (exit_fill_price * p["qty"] * 0.00125)  # STT applies on sell
-                exit_exchange = (exit_fill_price * p["qty"] * 0.00053)
-                exit_gst = (exit_brokerage + exit_exchange) * 0.18
-                exit_friction = exit_brokerage + exit_stt + exit_exchange + exit_gst
+                exit_friction = float(IndianDerivativesCostEngine.calculate_order_friction(
+                    trade_date=today_date_str, price=exit_fill_price, qty=p["qty"], side="SELL"
+                ).total_friction)
             else:
                 # Realized fill on buy: competitive near touch bounded by ask
                 exit_fill_price = round(min(quote_a, curr_ltp + 0.10), 2)
                 gross_pnl = (p["entry_price"] - curr_ltp) * p["qty"]
                 ltp_ret_pct = ((p["entry_price"] - curr_ltp) / p["entry_price"]) * 100.0
                 ret_pct = ((p["entry_price"] - exit_fill_price) / p["entry_price"]) * 100.0
-                exit_brokerage = 20.0
-                exit_stt = 0.0
-                exit_exchange = (exit_fill_price * p["qty"] * 0.00053)
-                exit_gst = (exit_brokerage + exit_exchange) * 0.18
-                exit_friction = exit_brokerage + exit_stt + exit_exchange + exit_gst
+                exit_friction = float(IndianDerivativesCostEngine.calculate_order_friction(
+                    trade_date=today_date_str, price=exit_fill_price, qty=p["qty"], side="BUY"
+                ).total_friction)
 
             total_friction = round(p.get("entry_friction", 0.0) + exit_friction, 2)
             net_pnl = round(gross_pnl - total_friction, 2)
+            net_return_pct = (net_pnl / (p["entry_price"] * p["qty"]) * 100.0) if p["entry_price"] > 0 else 0.0
 
             p["current_price"] = round(curr_ltp, 2)
             p["holding_seconds"] = round(now_ts - p.get("entry_epoch", now_ts), 1)
@@ -1613,9 +1982,9 @@ class LiveQuantPaperTrader:
             p["estimated_close_cost"] = round(exit_friction, 2)
             p["friction_cost"] = round(total_friction, 2)
             p["unrealized_pnl"] = round(net_pnl, 2)
-            p["return_pct"] = round(ret_pct, 2)
+            # Reconcile display Return % directly with Net Unrealized P&L (so Net P&L / Cost == Return %)
+            p["return_pct"] = round(net_return_pct, 2)
             p["ltp_ret_pct"] = round(ltp_ret_pct, 2)
-            net_return_pct = (net_pnl / (p["entry_price"] * p["qty"]) * 100.0) if p["entry_price"] > 0 else 0.0
             p["net_return_pct"] = round(net_return_pct, 2)
             p["max_ret_pct"] = max(p.get("max_ret_pct", ret_pct), ret_pct)
             p["max_net_return_pct"] = max(p.get("max_net_return_pct", net_return_pct), net_return_pct)
@@ -1624,6 +1993,7 @@ class LiveQuantPaperTrader:
             pos_chain_obj = chains_map.get(p_exp) or (chains_list[0] if chains_list else {})
             pos_chain_list = pos_chain_obj.get("chain", [])
             pos_ttm = calculate_ttm_years(p_exp) if p_exp else (calculate_ttm_years(pos_chain_obj.get("expiry_date", "")) if pos_chain_obj.get("expiry_date") else (7.0 / 365.0))
+            pos_r = float(pos_chain_obj.get("implied_r")) if pos_chain_obj.get("implied_r") is not None else r
             current_surface_vol, surface_peer_count = estimate_leave_one_out_surface_volatility(
                 pos_chain_list, p["type"], p["strike"], spot, self.egarch_vol
             )
@@ -1631,11 +2001,27 @@ class LiveQuantPaperTrader:
                 spot=spot,
                 strike=p["strike"],
                 time_to_expiry=pos_ttm,
-                risk_free_rate=r,
+                risk_free_rate=pos_r,
                 volatility=current_surface_vol,
                 option_type=p["type"],
                 dividend_yield=q
             )
+            live_iv_val = float(market_quote.get("iv") or current_surface_vol or self.atm_iv)
+            live_greeks = calculate_greeks(
+                spot=spot,
+                strike=p["strike"],
+                time_to_expiry=pos_ttm,
+                risk_free_rate=pos_r,
+                volatility=max(0.05, live_iv_val),
+                option_type=p["type"],
+                dividend_yield=q,
+            )
+            if live_greeks.get("delta") is not None:
+                p["delta"] = round(float(live_greeks["delta"]), 4)
+            if live_greeks.get("theta") is not None:
+                p["theta"] = round(float(live_greeks["theta"]), 2)
+            if live_greeks.get("vega") is not None:
+                p["vega"] = round(float(live_greeks["vega"]), 2)
             p["current_model_vol"] = round(current_surface_vol, 4)
             p["surface_peer_count"] = surface_peer_count
             dist_entry = abs(p["entry_price"] - p["entry_fair"])
@@ -1684,7 +2070,7 @@ class LiveQuantPaperTrader:
             p["target_hit"] = target_hit
 
             # Prune toxic approaching ITM positions before gamma explosions occur
-            curr_delta = p.get("delta", 0.3)
+            curr_delta = p.get("delta", 0.25)
             is_toxic_itm = False
             if p["side"] == "SELL":
                 if p["type"] == "call" and (spot >= (p["strike"] - 45.0) or abs(curr_delta) > 0.42):
@@ -1702,51 +2088,52 @@ class LiveQuantPaperTrader:
             holding_secs = p.get("holding_seconds", 0.0)
             is_matured = holding_secs >= 90.0
 
+            vwap_cur = self.session_vwap if self.session_vwap > 0 else spot
             # 0. Emergency Circuit Breakers (Can exit anytime on true market price dislocation)
             if catastrophic_breach or ltp_ret_pct <= -13.0:
                 exit_reason = f"CATASTROPHIC_STOP (Hard safety bound cut @ LTP ₹{curr_ltp:.2f} • {ltp_ret_pct:.1f}%)"
             elif is_toxic_itm:
                 exit_reason = f"GAMMA_INVALIDATION_PRUNE (Delta: {p.get('delta', 0.5):.2f} | Strike {p['strike']} vs Spot {spot:.1f} • Cut before gamma spike)"
-            elif p["side"] == "BUY" and holding_secs >= 45.0 and ltp_ret_pct <= -9.0:
+            elif p["side"] == "BUY" and holding_secs >= 45.0 and ltp_ret_pct <= -8.0:
                 # Fast Stop Cut for Long Option Buyers (Negative Theta Protection)
                 exit_reason = f"BUYER_MOMENTUM_STOP_CUT (Fast cut at {ltp_ret_pct:+.1f}% to prevent theta erosion • LTP ₹{curr_ltp:.2f})"
-            elif p["side"] == "BUY" and holding_secs >= 120.0 and ltp_ret_pct <= -5.0 and (
-                (p["type"] == "call" and self.spot_drift_5m <= -18.0) or
-                (p["type"] == "put" and self.spot_drift_5m >= 18.0)
+            elif p["side"] == "BUY" and holding_secs >= 120.0 and ltp_ret_pct <= -6.8 and (
+                (p["type"] == "call" and self.spot_drift_5m <= -22.0 and spot < (vwap_cur - 3.0)) or
+                (p["type"] == "put" and self.spot_drift_5m >= 22.0 and spot > (vwap_cur + 3.0))
             ):
-                # Trend Momentum Invalidation for Long Option Buyers (Only when option is losing and spot decisively reverses)
+                # Trend Momentum Invalidation for Long Option Buyers (requires genuine 5m reversal + VWAP break)
                 drift_dir = "negative" if p["type"] == "call" else "positive"
                 exit_reason = f"MOMENTUM_REVERSAL_CUT (Spot drift turned {drift_dir} {self.spot_drift_5m:+.1f} pts against Long {p['type'].upper()} • Cut at {ltp_ret_pct:+.1f}%)"
-            elif stop_breached and ltp_ret_pct <= -9.5:
-                # Immediate hard stop when true loss touches -9.5%
+            elif stop_breached and ltp_ret_pct <= -8.5:
+                # Immediate hard stop when loss reaches -8.5%+ (prevents gapping into catastrophic stop)
                 exit_reason = f"STATISTICAL_DIVERGENCE_EXIT (Hard Stop Hit @ LTP ₹{curr_ltp:.2f} vs Bound ₹{stop_price:.2f} • {ltp_ret_pct:.1f}%)"
             elif stop_breached:
-                # 1-tick confirmation noise shield for border stop breaches
+                # 1-tick confirmation noise shield only for mild border touches (> -8.5%)
                 breach_count = p.get("stop_breach_count", 0) + 1
                 p["stop_breach_count"] = breach_count
-                if breach_count < 2 and ltp_ret_pct > -9.5:
+                if breach_count < 2 and ltp_ret_pct > -8.5:
                     p["spike_shield_active"] = True
                     self.log(f"🛡️ [SPIKE SHIELD] {p['trade_id']} touched invalidation bound (LTP ₹{curr_ltp:.2f} vs Bound ₹{stop_price:.2f}). Absorbing noise ({breach_count}/2)...")
                 else:
                     exit_reason = f"STATISTICAL_DIVERGENCE_EXIT (Model Invalidation @ LTP ₹{curr_ltp:.2f} vs Bound ₹{stop_price:.2f} • {ltp_ret_pct:.1f}%)"
-            elif p["side"] == "BUY" and target_hit and (net_return_pct >= 14.0 and net_pnl >= 450.0):
-                # Quick momentum target hit for Long Option Buyer
+            elif p["side"] == "BUY" and target_hit and (net_return_pct >= 18.0 and net_pnl >= 600.0):
+                # Target hit for Long Option Buyer
                 exit_reason = f"BUY_TARGET_CONVERGED ({conv_pct:.0f}% Alpha Captured • Exit ₹{exit_fill_price:.2f} ≈ Target ₹{target_price:.2f} • Net +{net_return_pct:.1f}%)"
-            elif p["side"] == "BUY" and is_matured and (((conv_pct >= 75.0 and net_return_pct >= 12.0) or net_return_pct >= 16.0) and net_pnl >= 400.0):
-                # Quick harvest on Long Option before theta decays gains
-                exit_reason = f"MOMENTUM_ALPHA_HARVEST (Captured quick gain +{net_return_pct:.1f}% before theta decay)"
+            elif p["side"] == "BUY" and is_matured and (((conv_pct >= 85.0 and net_return_pct >= 14.0) or net_return_pct >= 24.0) and net_pnl >= 500.0):
+                # Harvest only on full convergence or extreme +24%+ gain; allow +16%..+24% runners to trail upward!
+                exit_reason = f"MOMENTUM_ALPHA_HARVEST (Captured gain +{net_return_pct:.1f}% at {conv_pct:.0f}% convergence)"
             elif target_hit and (net_return_pct >= 14.0 or (p["side"] == "SELL" and ret_pct >= 24.0)):
                 # 1. Primary Objective: Target Fair Price Reached WITH Substantial Profit
                 exit_reason = f"TARGET_CONVERGED ({conv_pct:.0f}% Alpha Captured • Exit ₹{exit_fill_price:.2f} ≈ Target ₹{target_price:.2f} • Net +{net_return_pct:.1f}%)"
-            # 2. Dynamic Trailing Profit Ratchet: Let winners run, but lock in home runs!
+            # 2. Dynamic Trailing Profit Ratchet: Let winners run, and lock in home runs cleanly!
             elif is_matured and p.get("max_net_return_pct", net_return_pct) >= 25.0 and net_return_pct <= (p.get("max_net_return_pct", net_return_pct) - 5.0) and net_return_pct >= 20.0:
                 exit_reason = f"TRAILING_PROFIT_LOCK_TIER3 (Peak: +{p.get('max_net_return_pct', net_return_pct):.1f}% -> Secured +{net_return_pct:.1f}% • Locked +20%+)"
             elif is_matured and p.get("max_net_return_pct", net_return_pct) >= 17.0 and net_return_pct <= (p.get("max_net_return_pct", net_return_pct) - 3.5) and net_return_pct >= 13.5:
                 exit_reason = f"TRAILING_PROFIT_LOCK_TIER2 (Peak: +{p.get('max_net_return_pct', net_return_pct):.1f}% -> Secured +{net_return_pct:.1f}% • Locked +13.5%+)"
             elif is_matured and p.get("max_net_return_pct", net_return_pct) >= 12.0 and net_return_pct <= (p.get("max_net_return_pct", net_return_pct) - 3.0) and net_return_pct >= 9.0:
                 exit_reason = f"TRAILING_PROFIT_LOCK_TIER1 (Peak: +{p.get('max_net_return_pct', net_return_pct):.1f}% -> Secured +{net_return_pct:.1f}% • Locked +9%+)"
-            elif is_matured and p.get("max_net_return_pct", net_return_pct) >= 9.0 and net_return_pct <= 5.0 and net_return_pct >= 2.5:
-                # Breakeven Defense: Protect winning trades from falling into negative loss
+            elif is_matured and p.get("max_net_return_pct", net_return_pct) >= 11.5 and net_return_pct <= 5.0 and net_return_pct >= 2.5:
+                # Breakeven Defense: Protect confirmed +11.5%+ winners without choking normal pullbacks
                 exit_reason = f"BREAKEVEN_DEFENSE_RATCHET (Peak was +{p.get('max_net_return_pct', net_return_pct):.1f}% -> Defended at +{net_return_pct:.1f}% • Fees Covered)"
             elif is_matured and conv_pct >= 85.0 and net_return_pct >= 15.0:
                 # 3. Mathematical Mispricing Gap Narrowed >= 85% after all costs
@@ -1769,10 +2156,54 @@ class LiveQuantPaperTrader:
                     exit_reason = "EOD_SQUAREOFF"
 
             if exit_reason:
+                exit_hook = getattr(self, "on_exit_signal", None)
+                if callable(exit_hook):
+                    try:
+                        exit_resp = exit_hook({
+                            "trade_id": p["trade_id"],
+                            "symbol": self.symbol,
+                            "strike": float(p["strike"]),
+                            "option_type": str(p["type"]).upper(),
+                            "expiry": str(p.get("expiry", "")),
+                            "exit_side": "BUY" if p["side"] == "SELL" else "SELL",
+                            "qty": int(p["qty"]),
+                            "limit_price": float(exit_fill_price),
+                            "ltp": float(curr_ltp),
+                            "reason": exit_reason,
+                            "broker_order_id": p.get("broker_order_id"),
+                        })
+                        if isinstance(exit_resp, dict):
+                            if str(exit_resp.get("status", "")).upper() in ("REJECTED", "FAILED"):
+                                self.log(f"⚠️ [EXIT REJECTED] {p['trade_id']} exit rejected by OMS hook: {exit_resp.get('reason', 'REJECTED')}. Keeping OPEN for retry.")
+                                remaining_positions.append(p)
+                                continue
+                            if exit_resp.get("filled_price"):
+                                exit_fill_price = round(float(exit_resp["filled_price"]), 2)
+                                close_side = "BUY" if p["side"] == "SELL" else "SELL"
+                                exit_friction = float(IndianDerivativesCostEngine.calculate_order_friction(
+                                    trade_date=today_date_str, price=exit_fill_price, qty=p["qty"], side=close_side
+                                ).total_friction)
+                                total_friction = round(p.get("entry_friction", 0.0) + exit_friction, 2)
+                                p["friction_cost"] = total_friction
+                    except Exception as exit_err:
+                        self.log(f"⚠️ [EXIT HOOK ERROR] {p['trade_id']}: {exit_err}. Keeping OPEN for retry.")
+                        remaining_positions.append(p)
+                        continue
+
+                # Reconcile closed realized P&L strictly with actual exit_fill_price BEFORE updating loss cooldown counters
+                realized_gross = ((exit_fill_price - p["entry_price"]) * p["qty"]) if p["side"] == "BUY" else ((p["entry_price"] - exit_fill_price) * p["qty"])
+                realized_net = round(realized_gross - total_friction, 2)
+                realized_ret_pct = (realized_net / (p["entry_price"] * p["qty"]) * 100.0) if p["entry_price"] > 0 else 0.0
+                p["gross_pnl"] = round(realized_gross, 2)
+                p["net_pnl"] = realized_net
+                p["unrealized_pnl"] = realized_net
+                p["return_pct"] = round(realized_ret_pct, 2)
+                p["net_return_pct"] = round(realized_ret_pct, 2)
+
                 # Record strike cooldown with spot at exit to prevent immediate whipsaw re-entry!
                 k = (float(p["strike"]), str(p["type"]).lower(), str(p.get("expiry", "")))
                 self.strike_cooldown[k] = (time.time(), spot)
-                if net_pnl < 0:
+                if realized_net < 0:
                     self.strike_loss_counts[k] = self.strike_loss_counts.get(k, 0) + 1
                     now_ep = time.time()
                     p_type_l = str(p.get("type", "")).lower()
@@ -1784,107 +2215,157 @@ class LiveQuantPaperTrader:
                         self.last_long_call_stop_epoch = now_ep
                     elif p["side"] == "BUY" and p_type_l == "put":
                         self.last_long_put_stop_epoch = now_ep
+
                 # Close trade
                 p["status"] = "CLOSED"
                 p["exit_price"] = round(exit_fill_price, 2)
                 p["exit_time"] = now_dt.strftime("%H:%M:%S")
                 p["exit_reason"] = exit_reason
-                p["realized_pnl"] = p["net_pnl"]
+                p["realized_pnl"] = realized_net
                 self.closed_trades.append(p)
                 self._persist_trade(p)
-                self.log(f"🔔 [EXIT TRIGGERED] {p['trade_id']} | {p['instrument']} closed @ ₹{exit_fill_price:.2f} | Net P&L: {'+' if net_pnl >= 0 else ''}₹{net_pnl:,.2f} ({ret_pct:+.1f}%) | Reason: {exit_reason}")
+                self.log(f"🔔 [EXIT TRIGGERED] {p['trade_id']} | {p['instrument']} closed @ ₹{exit_fill_price:.2f} | Net P&L: {'+' if realized_net >= 0 else ''}₹{realized_net:,.2f} ({realized_ret_pct:+.1f}%) | Reason: {exit_reason}")
             else:
-                self._persist_trade(p)
+                # Only write open position to SQLite when price changed or every 2.5s (avoids 4x/sec disk thrashing)
+                if p.get("_last_persisted_ltp") != p["current_price"] or (now_ts - p.get("_last_persist_ts", 0.0)) >= 2.5:
+                    p["_last_persisted_ltp"] = p["current_price"]
+                    p["_last_persist_ts"] = now_ts
+                    self._persist_trade(p)
                 remaining_positions.append(p)
 
         self.positions = remaining_positions
 
     def print_terminal_dashboard(self):
-        """Institutional Bloomberg-terminal-style dense ASCII dashboard."""
-        # Fast, flicker-free ANSI terminal reset (avoids spawning slow subshell processes and prevents terminal pipe buffer freezes)
-        sys.stdout.write("\033[2J\033[H")
-        sys.stdout.flush()
+        """Institutional Bloomberg-terminal-style dense ASCII dashboard (lock-free I/O via atomic <0.2ms snapshot)."""
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        total_realized_net = sum(t.get("realized_pnl", t.get("net_pnl", 0.0)) for t in self.closed_trades)
-        total_unrealized_net = sum(p["net_pnl"] for p in self.positions)
+        with self.trade_lock:
+            pos_snap = [dict(p) for p in self.positions]
+            closed_snap = list(self.closed_trades)
+            used_margin_v = self.used_margin
+            used_short_margin_v = self.used_short_margin
+            used_long_margin_v = self.used_long_margin
+            free_margin_v = self.free_margin
+            margin_util_v = self.margin_utilization_pct
+            today_net_pnl_v = self.today_net_pnl
+            account_eq_v = self.account_equity
+            daily_roi_v = self.daily_roi_pct
+
+        with self.feed_lock:
+            chain_snap = dict(self.last_chain_data) if self.last_chain_data else {}
+            cur_spot = self.current_spot
+            init_spot = self.initial_spot
+            fwd_price = self.forward_price
+            atm_st = self.atm_strike
+            imp_r = self.implied_r
+            div_y = self.dividend_yield
+            cur_ttm = self.current_ttm
+            eg_vol = self.egarch_vol
+            a_iv = self.atm_iv
+            t_vol = self.tick_vol
+            i_vol = self.intraday_vol
+            d_vol = self.daily_vol
+            reg_str = self.regime
+            tr_reg = self.trend_regime
+            m_bias = self.macro_session_bias
+            d15 = self.spot_drift_15m
+            d5 = self.spot_drift_5m
+            s_vwap = self.session_vwap
+            s_open = self.session_open_spot
+
+        total_realized_net = sum(t.get("realized_pnl", t.get("net_pnl", 0.0)) for t in closed_snap)
+        total_unrealized_net = sum(p["net_pnl"] for p in pos_snap)
         total_net_pnl = total_realized_net + total_unrealized_net
 
-        total_realized_gross = sum(t.get("gross_pnl", t.get("realized_pnl", t.get("net_pnl", 0.0))) for t in self.closed_trades)
-        total_unrealized_gross = sum(p.get("gross_pnl", 0.0) for p in self.positions)
+        total_realized_gross = sum(t.get("gross_pnl", t.get("realized_pnl", t.get("net_pnl", 0.0))) for t in closed_snap)
+        total_unrealized_gross = sum(p.get("gross_pnl", 0.0) for p in pos_snap)
         total_gross_pnl = total_realized_gross + total_unrealized_gross
-        total_friction_incurred = sum(t.get("friction_cost", 0.0) for t in self.closed_trades) + sum(p.get("incurred_friction", p.get("entry_friction", 0.0)) for p in self.positions)
+        total_friction_incurred = sum(t.get("friction_cost", 0.0) for t in closed_snap) + sum(p.get("incurred_friction", p.get("entry_friction", 0.0)) for p in pos_snap)
 
-        all_trades_count = len(self.closed_trades)
-        winning_trades = sum(1 for t in self.closed_trades if t.get("realized_pnl", t.get("net_pnl", 0.0)) > 0)
+        all_trades_count = len(closed_snap)
+        winning_trades = sum(1 for t in closed_snap if t.get("realized_pnl", t.get("net_pnl", 0.0)) > 0)
         win_rate = (winning_trades / all_trades_count * 100) if all_trades_count > 0 else 0.0
 
         # Convergence score
-        total_positions_evaluated = len(self.positions) + len(self.closed_trades)
-        converged_positions = sum(1 for p in self.positions if p["converged"]) + sum(1 for t in self.closed_trades if t.get("converged", False))
+        total_positions_evaluated = len(pos_snap) + len(closed_snap)
+        converged_positions = sum(1 for p in pos_snap if p["converged"]) + sum(1 for t in closed_snap if t.get("converged", False))
         convergence_pct = (converged_positions / total_positions_evaluated * 100) if total_positions_evaluated > 0 else 0.0
 
-        net_delta = sum(p.get("delta", 0.5) * (1 if p["side"] == "BUY" else -1) * p["qty"] for p in self.positions)
-        net_theta = sum(p.get("theta", -10.0) * (1 if p["side"] == "BUY" else -1) * p["qty"] for p in self.positions)
+        net_delta = sum(p.get("delta", 0.5) * (1 if p["side"] == "BUY" else -1) * p["qty"] for p in pos_snap)
+        net_theta = sum(p.get("theta", -10.0) * (1 if p["side"] == "BUY" else -1) * p["qty"] for p in pos_snap)
 
-        print("=" * 118)
-        print(f"  QUANT NIFTY 50 OPTIONS MISPRICING & PAPER TRADING ENGINE  │  {now_str} IST")
-        print("=" * 118)
-        print(f"  SPOT PRICE:       ₹{self.current_spot:,.2f} (Δ {self.current_spot - self.initial_spot:+.2f})  │  SYNTHETIC FORWARD: ₹{self.forward_price:,.2f}  │  ATM STRIKE: {self.atm_strike}")
-        print(f"  IMPLIED RATE (r): {self.implied_r*100:.2f}% (Put-Call Parity)  │  DIVIDEND YIELD (q): {self.dividend_yield*100:.2f}%  │  TTM: {self.current_ttm*365:.2f}d ({self.current_ttm:.5f}y)")
-        print(f"  VOLATILITY (σ):   Fused: {self.egarch_vol*100:.2f}%  │  ATM IV: {self.atm_iv*100:.2f}%  │  Tick Vol: {self.tick_vol*100:.2f}%  │  5m Realized: {self.intraday_vol*100:.2f}%")
-        trend_status = f"{self.trend_regime} [Bias: {self.macro_session_bias}] (15m: {self.spot_drift_15m:+.1f} | 5m: {self.spot_drift_5m:+.1f} | VWAP: ₹{self.session_vwap:.1f} | Open: ₹{self.session_open_spot:.1f})"
-        print(f"  MARKET REGIME:    Vol: {self.regime:<11} │ Trend: {trend_status}")
-        print(f"  CAPITAL & MARGIN: Used: ₹{self.used_margin:,.0f} ({self.margin_utilization_pct:.1f}%) │ Free: ₹{self.free_margin:,.0f} │ Net Delta: {net_delta:+.1f} Δ │ Net Theta: ₹{net_theta:+.1f}/day")
-        print("-" * 118)
-        print(f"  NET REALIZED P&L: {'+' if total_realized_net >= 0 else ''}₹{total_realized_net:,.2f}  │  UNREALIZED: {'+' if total_unrealized_net >= 0 else ''}₹{total_unrealized_net:,.2f}  │  TOTAL P&L: {'+' if total_net_pnl >= 0 else ''}₹{total_net_pnl:,.2f}")
-        print(f"  ACCURACY (WINS):  {win_rate:5.1f}% ({winning_trades}/{all_trades_count})  │  CONVERGENCE: {convergence_pct:5.1f}% ({converged_positions}/{total_positions_evaluated})  │  POSITIONS: {len(self.positions)}/{self.max_positions}")
-        print("=" * 118)
+        out = []
+        out.append("=" * 118)
+        out.append(f"  QUANT NIFTY 50 OPTIONS MISPRICING & PAPER TRADING ENGINE  │  {now_str} IST")
+        out.append("=" * 118)
+        out.append(f"  SPOT PRICE:       ₹{cur_spot:,.2f} (Δ {cur_spot - init_spot:+.2f})  │  SYNTHETIC FORWARD: ₹{fwd_price:,.2f}  │  ATM STRIKE: {atm_st}")
+        out.append(f"  IMPLIED RATE (r): {imp_r*100:.2f}% (Put-Call Parity)  │  DIVIDEND YIELD (q): {div_y*100:.2f}%  │  TTM: {cur_ttm*365:.2f}d ({cur_ttm:.5f}y)")
+        out.append(f"  VOLATILITY (σ):   Fused: {eg_vol*100:.2f}%  │  ATM IV: {a_iv*100:.2f}%  │  Tick Vol: {t_vol*100:.2f}%  │  5m Realized: {i_vol*100:.2f}%")
+        trend_status = f"{tr_reg} [Bias: {m_bias}] (15m: {d15:+.1f} | 5m: {d5:+.1f} | VWAP: ₹{s_vwap:.1f} | Open: ₹{s_open:.1f})"
+        out.append(f"  MARKET REGIME:    Vol: {reg_str:<11} │ Trend: {trend_status}")
+        out.append(f"  CAPITAL & MARGIN: Used: ₹{used_margin_v:,.0f} ({margin_util_v:.1f}%) │ Free: ₹{free_margin_v:,.0f} │ Net Delta: {net_delta:+.1f} Δ │ Net Theta: ₹{net_theta:+.1f}/day")
+        out.append("-" * 118)
+        out.append(f"  NET REALIZED P&L: {'+' if total_realized_net >= 0 else ''}₹{total_realized_net:,.2f}  │  UNREALIZED: {'+' if total_unrealized_net >= 0 else ''}₹{total_unrealized_net:,.2f}  │  TOTAL P&L: {'+' if total_net_pnl >= 0 else ''}₹{total_net_pnl:,.2f}")
+        out.append(f"  ACCURACY (WINS):  {win_rate:5.1f}% ({winning_trades}/{all_trades_count})  │  CONVERGENCE: {convergence_pct:5.1f}% ({converged_positions}/{total_positions_evaluated})  │  POSITIONS: {len(pos_snap)}/{self.max_positions}")
+        out.append("=" * 118)
 
-        print("\n[LIVE NSE OPTION CHAIN - PNSEA]")
-        print(f"  Source: {self.last_chain_data.get('expiry_source', 'unavailable')} | Timestamp: {self.last_chain_data.get('timestamp', '--')} | Expiry: {self.last_chain_data.get('expiry_date', '--')}")
-        print(f"  {'STRIKE':>8} {'CALL LTP':>9} {'CALL BID':>9} {'CALL ASK':>9} {'CALL IV':>8} │ {'PUT LTP':>9} {'PUT BID':>9} {'PUT ASK':>9} {'PUT IV':>8}")
-        print("-" * 118)
-        for item in self.last_chain_data.get("chain", []):
+        out.append("\n[LIVE NSE OPTION CHAIN - PNSEA]")
+        out.append(f"  Source: {chain_snap.get('expiry_source', 'unavailable')} | Timestamp: {chain_snap.get('timestamp', '--')} | Expiry: {chain_snap.get('expiry_date', '--')}")
+        out.append(f"  {'STRIKE':>8} {'CALL LTP':>9} {'CALL BID':>9} {'CALL ASK':>9} {'CALL IV':>8} │ {'PUT LTP':>9} {'PUT BID':>9} {'PUT ASK':>9} {'PUT IV':>8}")
+        out.append("-" * 118)
+        for item in chain_snap.get("chain", []):
             call = item.get("call") or {}
             put = item.get("put") or {}
-            print(
+            out.append(
                 f"  {item.get('strike', 0):>8.0f} {call.get('ltp', 0):>9.2f} {call.get('bid', 0):>9.2f} "
                 f"{call.get('ask', 0):>9.2f} {call.get('iv', 0) * 100:>7.2f}% │ "
                 f"{put.get('ltp', 0):>9.2f} {put.get('bid', 0):>9.2f} {put.get('ask', 0):>9.2f} {put.get('iv', 0) * 100:>7.2f}%"
             )
-        print("=" * 118)
+        out.append("=" * 118)
 
         # Active Open Positions Table
-        print("\n[ACTIVE QUANT MISPRICING POSITIONS]")
-        print(f"  {'ID':<8} {'STRATEGY':<22} {'INSTRUMENT':<17} {'SIDE':<5} {'ENTRY':<7} {'LTP':<7} {'BSM FAIR':<9} {'ALPHA GAP':<10} {'CONV %':<7} {'NET P&L':<10} {'RET %':<8} {'STATUS'}")
-        print("-" * 128)
-        if not self.positions:
-            if self.today_net_pnl <= -self.max_daily_loss:
-                print(f"  🛑 [CIRCUIT BREAKER HALTED] Today's Net Loss ({format_inr(self.today_net_pnl, include_sign=True)}) exceeded daily limit ({format_inr(-self.max_daily_loss)}).")
-            elif self.today_net_pnl >= self.target_profit_amount:
-                print(f"  🎯 [PROFIT TARGET SECURED] Today's Net Profit ({format_inr(self.today_net_pnl, include_sign=True)}) hit target. Preserving capital.")
+        out.append("\n[ACTIVE QUANT MISPRICING POSITIONS]")
+        out.append(f"  {'ID':<8} {'STRATEGY':<22} {'INSTRUMENT':<17} {'SIDE':<5} {'ENTRY':<7} {'LTP':<7} {'BSM FAIR':<9} {'ALPHA GAP':<10} {'CONV %':<7} {'NET P&L':<10} {'RET %':<8} {'STATUS'}")
+        out.append("-" * 128)
+        if not pos_snap:
+            if today_net_pnl_v <= -self.max_daily_loss:
+                out.append(f"  🛑 [CIRCUIT BREAKER HALTED] Today's Net Loss ({format_inr(today_net_pnl_v, include_sign=True)}) exceeded daily limit ({format_inr(-self.max_daily_loss)}).")
+            elif today_net_pnl_v >= self.target_profit_amount:
+                out.append(f"  🎯 [PROFIT TARGET SECURED] Today's Net Profit ({format_inr(today_net_pnl_v, include_sign=True)}) hit target. Preserving capital.")
             else:
-                print("  No active positions. Scanning option chain for statistical mispricings...")
+                out.append("  No active positions. Scanning option chain for statistical mispricings...")
         else:
-            for p in self.positions:
+            for p in pos_snap:
                 pnl_str = f"{'+' if p['net_pnl'] >= 0 else ''}₹{p['net_pnl']:,.1f}"
                 ret_str = f"{'+' if p['return_pct'] >= 0 else ''}{p['return_pct']:.1f}%"
                 fair_val = p.get("current_fair", p.get("entry_fair", 0.0))
                 gap_val = p.get("mispricing_gap", abs(p["current_price"] - fair_val))
                 conv_val = p.get("convergence_pct", 0.0)
-                status_str = "🟢 CONVERGED" if p.get("target_hit") or conv_val >= 70.0 else ("🟡 CONVERGING" if conv_val >= 30.0 else "🔵 ACTIVE")
-                print(f"  {p['trade_id']:<8} {p['strategy'][:21]:<22} {p['instrument']:<17} {p['side']:<5} {p['entry_price']:<7.1f} {p['current_price']:<7.1f} {fair_val:<9.2f} ₹{gap_val:<9.2f} {conv_val:>5.1f}% {pnl_str:<10} {ret_str:<8} {status_str}")
+                if p.get("spike_shield_active"):
+                    status_str = "🛡️ SHIELD"
+                elif p.get("net_pnl", 0.0) < 0 and p.get("return_pct", 0.0) <= -2.0:
+                    status_str = "🔴 ADVERSE"
+                elif p.get("target_hit") or (conv_val >= 70.0 and p.get("net_pnl", 0.0) > 0):
+                    status_str = "🟢 CONVERGED"
+                elif conv_val >= 30.0 and p.get("net_pnl", 0.0) > 0:
+                    status_str = "🟡 CONVERGING"
+                else:
+                    status_str = "🔵 ACTIVE"
+                out.append(f"  {p['trade_id']:<8} {p['strategy'][:21]:<22} {p['instrument']:<17} {p['side']:<5} {p['entry_price']:<7.1f} {p['current_price']:<7.1f} {fair_val:<9.2f} ₹{gap_val:<9.2f} {conv_val:>5.1f}% {pnl_str:<10} {ret_str:<8} {status_str}")
 
         # Recent Closed Trades Table - Full Complete Un-truncated Ledger
-        sorted_closed = self.get_sorted_closed_trades(reverse=True)
-        print("-" * 155)
-        print(f"[COMPLETE CLOSED TRADE AUDIT LEDGER] ({len(sorted_closed)} Total Trades Executed — Ordered by Execution Time)")
+        sorted_closed = sorted(
+            closed_snap,
+            key=lambda t: (t.get("exit_time") or "00:00:00", int(str(t.get("trade_id", "")).replace("TRD-", "")) if str(t.get("trade_id", "")).replace("TRD-", "").isdigit() else 0),
+            reverse=True
+        )
+        out.append("-" * 155)
+        out.append(f"[COMPLETE CLOSED TRADE AUDIT LEDGER] ({len(sorted_closed)} Total Trades Executed — Ordered by Execution Time)")
         if not sorted_closed:
-            print("  No trades closed yet.")
+            out.append("  No trades closed yet.")
         else:
-            print(f" {'#':<3} │ {'Trade ID':<9} │ {'Entry':<8} {'Exit':<8} │ {'Contract':<17} {'Side':<4} │ {'Entry':>7} → {'Exit':>7} ( {'Target':>7} ) │ {'Gross P&L':>11} │ {'Fric':>7} │ {'Net P&L':>11} ({'Return':>7}) │ {'Status':<10} │ {'Exit Reason'}")
-            print("─" * 155)
+            out.append(f" {'#':<3} │ {'Trade ID':<9} │ {'Entry':<8} {'Exit':<8} │ {'Contract':<17} {'Side':<4} │ {'Entry':>7} → {'Exit':>7} ( {'Target':>7} ) │ {'Gross P&L':>11} │ {'Fric':>7} │ {'Net P&L':>11} ({'Return':>7}) │ {'Status':<10} │ {'Exit Reason'}")
+            out.append("─" * 155)
             for idx, t in enumerate(sorted_closed):
                 pnl_val = t.get('realized_pnl', t.get('net_pnl', 0.0))
                 pnl_str = format_inr(pnl_val, include_sign=True)
@@ -1897,16 +2378,211 @@ class LiveQuantPaperTrader:
                 entry_p = float(t.get('entry_price') or 0.0)
                 exit_p = float(t.get('exit_price') or 0.0)
                 tgt_p = float(t.get('target_price') or 0.0)
-                print(f" {idx+1:<3} │ {t['trade_id']:<9} │ {t.get('entry_time','--:--'):<8} {t.get('exit_time','--:--'):<8} │ {t['instrument']:<17} {t['side']:<4} │ ₹{entry_p:>6.2f} → ₹{exit_p:>6.2f} ( ₹{tgt_p:>5.2f} ) │ {gross_str:>11} │ {fric_str:>7} │ {pnl_str:>11} ({ret_str:>7}) │ {status_icon:<10} │ {clean_reason}")
-            print("─" * 155)
+                out.append(f" {idx+1:<3} │ {t['trade_id']:<9} │ {t.get('entry_time','--:--'):<8} {t.get('exit_time','--:--'):<8} │ {t['instrument']:<17} {t['side']:<4} │ ₹{entry_p:>6.2f} → ₹{exit_p:>6.2f} ( ₹{tgt_p:>5.2f} ) │ {gross_str:>11} │ {fric_str:>7} │ {pnl_str:>11} ({ret_str:>7}) │ {status_icon:<10} │ {clean_reason}")
+            out.append("─" * 155)
 
-        print("=" * 155)
-        print(f"  [Auto-Refresh every {self.update_interval}s | Immediate Exit on Target Touch | Max Capacity: {self.max_positions} Positions]")
-        print(f"  [⚡ MULTI-THREAD PIPELINE] Feeder: {getattr(self, 'feed_latency_ms', 0):.0f}ms | Risk Exec: {getattr(self, 'risk_latency_ms', 0):.0f}ms | Scan: {getattr(self, 'scan_latency_ms', 0):.0f}ms | Cycle: #{getattr(self, 'cycle_count', 0)} | Mode: SIMULTANEOUS]")
-        print("=" * 155)
+        out.append("=" * 155)
+        out.append(f"  [Auto-Refresh every {self.update_interval}s | Immediate Exit on Target Touch | Max Capacity: {self.max_positions} Positions]")
+        out.append(f"  [⚡ MULTI-THREAD PIPELINE] Feeder: {getattr(self, 'feed_latency_ms', 0):.0f}ms | Risk Exec: {getattr(self, 'risk_latency_ms', 0):.0f}ms | Scan: {getattr(self, 'scan_latency_ms', 0):.0f}ms | Cycle: #{getattr(self, 'cycle_count', 0)} | Mode: SIMULTANEOUS]")
+        out.append("=" * 155)
+
+        screen_text = "\n".join(out) + "\n"
+        if sys.stdout.isatty():
+            sys.stdout.write("\033[H" + screen_text + "\033[J")
+        else:
+            sys.stdout.write(screen_text)
         sys.stdout.flush()
 
-        # Live dashboard displayed to console
+        # Real-time Markdown Dashboard: Lock-free atomic writes
+        try:
+            now_mono = time.monotonic()
+            pos_count = len(pos_snap)
+            closed_count = len(closed_snap)
+            last_p_count = getattr(self, "_last_p_count", None)
+            last_c_count = getattr(self, "_last_c_count", None)
+            trade_state_changed = (pos_count != last_p_count or closed_count != last_c_count)
+            time_since_md = now_mono - getattr(self, "_last_md_write_mono", 0.0)
+            md_min_gap = max(1.5, float(self.update_interval) - 0.3)
+
+            if not (time_since_md >= md_min_gap or trade_state_changed):
+                return
+
+            self._last_md_write_mono = now_mono
+            self._last_p_count = pos_count
+            self._last_c_count = closed_count
+
+            live_md_path = OUTPUT_DIR / "LIVE_TERMINAL_DASHBOARD.md"
+            brain_md_path = Path("/Users/shauryakitavat/.gemini/antigravity/brain/9f41c880-3d96-4f10-8d63-6ee57a91e72a/LIVE_TERMINAL_DASHBOARD.md")
+
+            sorted_positions = sorted(
+                pos_snap,
+                key=lambda p: int(str(p.get("trade_id", "")).replace("TRD-", "0") if str(p.get("trade_id", "")).replace("TRD-", "").isdigit() else 0),
+                reverse=True
+            )
+            active_rows_list = []
+            for idx, p in enumerate(sorted_positions):
+                fair_val = p.get("current_fair", p.get("entry_fair", p["entry_price"]))
+                gap_val = p.get("mispricing_gap", abs(p["current_price"] - fair_val))
+                conv_val = p.get("convergence_pct", 0.0)
+                pos_margin = p.get("allocated_margin") or self.calculate_trade_margin(p["side"], p.get("current_price", p["entry_price"]), cur_spot, p.get("qty", self.lot_size))
+                pos_delta = p.get('delta', 0.0) * (1.0 if p['side'] == 'BUY' else -1.0)
+                if p.get("spike_shield_active"):
+                    status_badge = "🛡️ SPIKE SHIELD"
+                elif p.get("net_pnl", 0.0) < 0 and p.get("return_pct", 0.0) <= -2.0:
+                    status_badge = "🔴 ADVERSE DRIFT"
+                elif p.get("target_hit") or (conv_val >= 70.0 and p.get("net_pnl", 0.0) > 0):
+                    status_badge = "🟢 CONVERGED"
+                elif conv_val >= 30.0 and p.get("net_pnl", 0.0) > 0:
+                    status_badge = "🟡 CONVERGING"
+                else:
+                    status_badge = "🔵 ACTIVE HARVEST"
+                active_rows_list.append(
+                    f"| {idx+1} | `{p['trade_id']}` | {p.get('strategy', 'Mispricing')} | {p['instrument']} | **{p['side']}** | {p['qty']} | {format_inr(pos_margin)} | ₹{p['entry_price']:.2f} | ₹{p['current_price']:.2f} | **₹{fair_val:.2f}** | ₹{gap_val:.2f} | **{conv_val:+.1f}%** | {pos_delta:+.2f} | {format_inr(p.get('gross_pnl', 0.0), include_sign=True)} | {format_inr(p.get('friction_cost', 0.0))} | **{format_inr(p['net_pnl'], include_sign=True)}** | {p.get('return_pct', 0.0):+.1f}% | {status_badge} |"
+                )
+            active_rows = "\n".join(active_rows_list) if active_rows_list else "| - | - | - | - | - | - | - | No active positions. Scanning option chain for statistical mispricings... | - | - | - | - | - | - | - | - | - | - |"
+
+            chain_rows_list = []
+            for item in chain_snap.get("chain", []):
+                call = item.get("call") or {}
+                put = item.get("put") or {}
+                chain_rows_list.append(
+                    f"| {item.get('strike', 0):.0f} | {call.get('ltp', 0):.2f} | {call.get('bid', 0):.2f} | {call.get('ask', 0):.2f} | {call.get('iv', 0) * 100:.2f}% | {put.get('ltp', 0):.2f} | {put.get('bid', 0):.2f} | {put.get('ask', 0):.2f} | {put.get('iv', 0) * 100:.2f}% |"
+                )
+            chain_rows = "\n".join(chain_rows_list) if chain_rows_list else "| - | - | - | - | - | - | - | - | - |"
+
+            closed_rows_list = []
+            for idx, t in enumerate(sorted_closed):
+                pnl_val = t.get('realized_pnl', t.get('net_pnl', 0.0))
+                gross_val = t.get('gross_pnl', pnl_val)
+                fric_val = t.get('friction_cost', 0.0)
+                status_icon = "🟢 PROFIT" if (pnl_val or 0.0) >= 0 else "🔴 LOSS"
+                clean_reason = str(t.get('exit_reason', '')).replace('|', '•').strip()
+                dur_secs = float(t.get('holding_seconds') or 0.0)
+                duration_str = f"{round(dur_secs/60.0, 1)}m"
+                entry_p = float(t.get('entry_price') or 0.0)
+                exit_p = float(t.get('exit_price') or 0.0)
+                tgt_p = float(t.get('target_price') or 0.0)
+                stp_p = float(t.get('stop_price') or 0.0)
+                ret_pct_val = float(t.get('return_pct') or 0.0)
+                closed_rows_list.append(
+                    f"| {idx+1} | `{t['trade_id']}` | {t.get('entry_time', '--:--')} | {t.get('exit_time', '--:--')} | {t['instrument']} | **{t['side']}** | {t['qty']} | ₹{entry_p:.2f} | ₹{tgt_p:.2f} | ₹{stp_p:.2f} | ₹{exit_p:.2f} | {format_inr(gross_val, include_sign=True)} | {format_inr(fric_val)} | **{format_inr(pnl_val, include_sign=True)}** | {ret_pct_val:+.1f}% | {duration_str} | {status_icon} | {clean_reason} |"
+                )
+            closed_rows = "\n".join(closed_rows_list) if closed_rows_list else "| - | - | - | - | - | - | - | No trades closed yet today | - | - | - | - | - | - | - | - | - | - |"
+
+            target_badge = "🏆 TARGET ACHIEVED" if today_net_pnl_v >= self.target_profit_amount else "⏳ IN PROGRESS"
+            margin_roi_pct = (today_net_pnl_v / self.total_trading_margin * 100.0) if self.total_trading_margin > 0 else 0.0
+            cash_buffer_v = self.total_capital * (1.0 - self.max_margin_utilization)
+            feed_lat = getattr(self, 'feed_latency_ms', 0)
+            risk_lat = getattr(self, 'risk_latency_ms', 0)
+            scan_lat = getattr(self, 'scan_latency_ms', 0)
+
+            md_content = f"""# ⚡ LIVE QUANT TERMINAL — NIFTY 50 OPTIONS ENGINE
+**Last Market Tick:** `{now_str} IST` | **Underlying:** `NIFTY 50` | **Auto-Refresh:** Every `{self.update_interval}s` | **Cycle:** `#{getattr(self, 'cycle_count', 0)}`
+**Multi-Thread Pipeline:** ⚡ All 4 Workers Active (Feeder: `{feed_lat:.0f}ms` | Risk Exec: `{risk_lat:.0f}ms` | Scan: `{scan_lat:.0f}ms` | Mode: `SIMULTANEOUS`)
+
+---
+
+### 💰 Capital & Margin Allocation ({format_inr(self.total_capital)} Post-Filter Compounded Portfolio)
+| Metric | Real-Time Value | Metric | Real-Time Value |
+| :--- | :--- | :--- | :--- |
+| **Total Base Capital (incl. {format_inr(getattr(self, 'prior_post_filter_pnl', 0.0), include_sign=True)} prior)** | **{format_inr(self.total_capital)}** | **Current Account Equity** | **{format_inr(account_eq_v)}** |
+| **Total Utilized Margin** | **{format_inr(used_margin_v)}** ({margin_util_v:.1f}%) | **Free Trading Margin** | **{format_inr(free_margin_v)}** |
+| **Short Selling Margin (SPAN+Exp)** | **{format_inr(used_short_margin_v)}** / {format_inr(self.max_short_margin)} max | **Long Buying Margin (Premium)** | **{format_inr(used_long_margin_v)}** / {format_inr(self.max_long_margin)} max |
+| **Cash Safety Buffer (20%)** | **{format_inr(cash_buffer_v)}** (Untouchable) | **Today's Net ROI (Total Cap)** | **{daily_roi_v:+.2f}%** ({format_inr(today_net_pnl_v, include_sign=True)}) |
+| **Trading Margin Target (+{self.target_margin_roi:.2f}%)** | **{format_inr(self.target_profit_amount)}** (+{self.target_margin_roi:.2f}% of {format_inr(self.total_trading_margin)} Margin) | **Target Status** | **{target_badge}** |
+
+---
+
+### ⚡ Real-Time BSM Pricing & Econometric Parameter Engine
+All parameters directly governing option fair value and Greeks are continuously estimated and updated on every live market tick:
+
+| Parameter | Symbol | Live Value | Derivation Methodology & Data Source | Impact on Option Fair Value |
+| :--- | :--- | :--- | :--- | :--- |
+| **Spot Index Price** | $S$ | **₹{cur_spot:,.2f}** (Δ {cur_spot - init_spot:+.2f}) | Real-time direct tick feed from NSE NIFTY 50 | Governs intrinsic value & contract moneyness $(S - K)$ |
+| **Synthetic Forward Price** | $F$ | **₹{fwd_price:,.2f}** | Inverted from ATM Put-Call Parity $F = K_{{\\text{{ATM}}}} + e^{{rT}}(C - P)$ | Unbiased expected spot price at expiration |
+| **Nearest ATM Strike** | $K_{{\\text{{ATM}}}}$ | **{atm_st}** | Closest traded strike to current spot index | Benchmark strike for implied volatility & parity inversion |
+| **Time-to-Maturity** | $T$ | **{cur_ttm*365:.2f} days** ({cur_ttm:.6f} yrs) | High-precision countdown to 15:30:00 IST expiry | Exponential non-linear time decay ($\\Theta \\propto 1/\\sqrt{{T}}$) |
+| **Implied Risk-Free Rate** | $r$ | **{imp_r*100:.2f}%** | Inverted from ATM Put-Call Parity: $e^{{-rT}} = [S e^{{-qT}} - (C - P)] / K$ | Cost of carry & monetary discounting factor |
+| **Dividend Yield** | $q$ | **{div_y*100:.2f}%** | NIFTY 50 annualized constituent dividend yield | Lowers theoretical call values, raises put values |
+| **Live ATM Implied Vol** | $\\sigma_{{\\text{{ATM}}}}$ | **{a_iv*100:.2f}%** | Mean of live ATM Call & Put Black-Scholes IVs | Market consensus price of near-term uncertainty |
+| **Tick Realized Volatility** | $\\sigma_{{\\text{{tick}}}}$ | **{t_vol*100:.2f}%** | Time-normalized live tick returns | Captures micro-structure spikes & high-frequency shocks |
+| **5m Intraday Realized Vol** | $\\sigma_{{5\\text{{m}}}}$ | **{i_vol*100:.2f}%** | 5-minute bar returns over past 5 sessions | Realized intraday volatility clusters & session spikes |
+| **Daily EGARCH(1,1) Vol** | $\\sigma_{{\\text{{daily}}}}$ | **{d_vol*100:.2f}%** | 1-year daily asymmetric leverage GARCH model | Robust macro baseline correcting for volatility skew |
+| **Fused Model Volatility** | $\\sigma_{{\\text{{fused}}}}$ | **{eg_vol*100:.2f}%** | Forecast/realized blend: $65\\% \\sigma_{{5\\text{{m}}}} + 35\\% \\sigma_{{\\text{{daily}}}}$, with bounded tick-vol overlay | Independent pricing volatility for identifying statistical mispricings |
+| **Market Volatility Regime** | - | **`{reg_str}`** | Hidden Markov Model volatility state classification | Determines statistical conviction threshold |
+| **Trend & Momentum Regime** | - | **`{tr_reg}`** | Macro Bias: **`{m_bias}`** \\| 15m ({d15:+.1f} pts), 5m ({d5:+.1f} pts) vs VWAP (₹{s_vwap:.1f}) & Open (₹{s_open:.1f}) | Direct Gatekeeper: Trend-aligned CALL/PUT routing (BUY paused Tue & >13:15 IST) |
+
+---
+
+### 📊 Portfolio Performance & Risk Summary
+| Metric | Real-Time Value | Metric | Real-Time Value |
+| :--- | :--- | :--- | :--- |
+| **Total Net Realized P&L** | **{format_inr(total_realized_net, include_sign=True)}** | **Total Unrealized P&L** | **{format_inr(total_unrealized_net, include_sign=True)}** |
+| **Total Net P&L (All)** | **{format_inr(total_net_pnl, include_sign=True)}** | **Total Gross P&L** | {format_inr(total_gross_pnl, include_sign=True)} |
+| **Frictional Costs (STT + Fees)**| {format_inr(total_friction_incurred)} | **Win Rate** | **{win_rate:5.1f}%** ({winning_trades}/{all_trades_count} closed) |
+| **Convergence Rate** | **{convergence_pct:5.1f}%** ({converged_positions}/{total_positions_evaluated}) | **Active Concurrent Positions** | **{len(pos_snap)} / {self.max_positions} (Expanded)** |
+| **Net Portfolio Delta (Δ)** | **{net_delta:+.1f} Δ** | **Net Portfolio Theta (Θ)** | **₹{net_theta:+.1f}/day** |
+| **Today's Margin ROI** | **{margin_roi_pct:+.2f}%** ({format_inr(today_net_pnl_v, include_sign=True)} / {format_inr(self.target_profit_amount)}) | **Today's Closed Trades** | **{len(sorted_closed)} / {self.max_daily_closed_trades} max** |
+
+---
+
+### 🟢 Active Open Positions ({len(pos_snap)} Active | Margin Used: {format_inr(used_margin_v)} / {format_inr(self.total_capital * self.max_margin_utilization)})
+*Real-time monitoring of all active positions. Continuously evaluated against 1:2 risk-reward profit targets, breakeven thresholds, and trailing stops.*
+
+| # | Trade ID | Strategy | Contract | Side | Qty | Margin Req | Entry Price | Current LTP | BSM Model Fair | Alpha Gap (₹) | Conv % | Delta (Δ) | Gross P&L | Charges | Net Unrealized P&L | Return % | Status |
+| :---: | :---: | :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+{active_rows}
+
+---
+
+### 📈 Live NSE Option Chain (pnsea)
+**Source:** `{chain_snap.get('expiry_source', 'unavailable')}` | **Timestamp:** `{chain_snap.get('timestamp', '--')}` | **Expiry:** `{chain_snap.get('expiry_date', '--')}`
+
+| Strike | Call LTP | Call Bid | Call Ask | Call IV | Put LTP | Put Bid | Put Ask | Put IV |
+| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+{chain_rows}
+
+---
+
+### 📜 Complete Audit Ledger of Closed Trades ({len(closed_snap)} Total Trades Executed)
+*Complete chronological execution log (newest trades first). Every trade itemizes exact fill prices, target/stop levels, gross P&L, statutory friction & broker charges, net realized P&L, and exit trigger.*
+
+| # | Trade ID | Entry Time | Exit Time | Contract | Side | Qty | Entry Price | Target Price | Stop Loss | Exit Price | Gross P&L | Charges | Net Realized P&L | Return % | Duration | Status | Exit Trigger & Convergence |
+| :---: | :---: | :---: | :---: | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :--- |
+{closed_rows}
+
+---
+
+### 🏛️ Quantitative Mispricing Exploitation & Asymmetric Alpha Engine
+1. **Pure Relative-Value Mispricing Exploitation:**
+   - **Outright Statistical Edge:** Exploits econometric mispricings directly by shorting overpriced options (`ALPHA-SHORT`) and buying underpriced options (`ALPHA-LONG`) based on the BSM Local Volatility Surface and fused EGARCH baseline.
+   - **Balanced Capacity:** 4 slots guaranteed for `ALPHA-SHORT` and 3 slots for `ALPHA-LONG`, eliminating single-side capacity starvation.
+2. **Asymmetric Risk Management & Capital Preservation:**
+   - **Positive Payoff Asymmetry ($1 : 3.0+$ R:R):** Base profit target is calibrated at $+28\\%$ decay (expanding to $+25\\%$ to $+38\\%$) against a strict $9.5\\%$ stop-loss bound.
+   - **Catastrophic Emergency Cap:** Tightened hard circuit-breaker at $-12.5\\%$ max loss.
+   - **Gamma Invalidation Prune:** Exits short positions immediately if $|\\Delta| > 0.42$ or spot migrates within 45 points of strike before gamma shocks occur.
+   - **Multi-Tier Trailing Profit Ratchet:** Locks in gains during favorable moves:
+     - Peak $\\ge +11.5\\% \\implies$ moves stop to Breakeven $+2.5\\%$ (fees covered, guaranteed risk-free).
+     - Peak $\\ge +12.0\\% \\implies$ locks $+9.0\\%$ net.
+     - Peak $\\ge +17.0\\% \\implies$ locks $+13.5\\%$ net.
+     - Peak $\\ge +25.0\\% \\implies$ locks $+20.0\\%$ net.
+3. **Execution Pacing & Anti-Whipsaw Discipline:**
+   - **Execution Pacing:** 45s delay between consecutive fills to prevent burst stacking; 2-loss session strike blacklist.
+   - **Strike Cooldown & Entry Quality:** 600s/900s (or 65-pt move) strike cooldown; `SELL` requires Bid ₹45–₹95 & `Dev >= +6.5%` (`+7.0%` Calls) / `M >= 1.30`.
+   - **Fee-Viability Gate:** Enforces minimum 2.2x (`SELL`) / 2.5x (`BUY`) edge-to-cost ratio and ₹450+ gross alpha.
+"""
+            live_md_tmp = live_md_path.with_suffix(".tmp")
+            live_md_tmp.write_text(md_content)
+            live_md_tmp.replace(live_md_path)
+
+            if brain_md_path.parent.exists():
+                brain_md_tmp = brain_md_path.with_suffix(".tmp")
+                brain_md_tmp.write_text(md_content)
+                brain_md_tmp.replace(brain_md_path)
+
+        except Exception as md_err:
+            self.log(f"⚠️ Live markdown dashboard write notice: {md_err}")
+
 
 
 
@@ -2030,71 +2706,79 @@ class LiveQuantPaperTrader:
         init_data = self.fetch_market_state()
         if init_data:
             with self.feed_lock:
-                self.latest_chains = init_data
-            self._new_data_event.set()
+                init_snap = self.latest_snapshot
             with self.trade_lock:
-                self.update_open_positions(init_data)
+                self.update_open_positions(init_data, snapshot=init_snap)
             self.print_terminal_dashboard()
 
         def _market_feed_worker():
-            """Continuously streams fresh market state without blocking risk execution or scanning."""
+            """Continuously streams fresh market state; commits atomic snapshots and signals workers via Condition."""
             while self.running:
                 try:
                     t0 = time.perf_counter()
                     chain_data = self.fetch_market_state()
                     t1 = time.perf_counter()
                     self.feed_latency_ms = round((t1 - t0) * 1000.0, 1)
-
-                    if chain_data:
-                        with self.feed_lock:
-                            self.latest_chains = chain_data
-                        self._new_data_event.set()
-                    time.sleep(1.0)
+                    time.sleep(0.5 if chain_data else 1.5)
                 except Exception as feed_err:
                     self.log(f"Market feed worker notice: {feed_err}")
-                    time.sleep(2.0)
+                    time.sleep(1.5)
 
         def _risk_execution_worker():
-            """Evaluates active positions at high frequency (sub-second) for instant risk cuts & profit locks."""
+            """Condition-gated risk monitor: wakes in <1ms on fresh feed_seq with zero 20x/s busy-spinning."""
+            last_risk_seq = 0
             while self.running:
                 try:
-                    # React immediately on new data event or check every 250ms
-                    self._new_data_event.wait(timeout=0.25)
-                    with self.feed_lock:
-                        chains = list(self.latest_chains)
+                    with self._data_cond:
+                        self._data_cond.wait_for(
+                            lambda: (not self.running) or (self.feed_seq != last_risk_seq),
+                            timeout=0.5
+                        )
+                        if not self.running:
+                            break
+                        if self.feed_seq == last_risk_seq:
+                            continue
+                        last_risk_seq = self.feed_seq
+                        snap = self.latest_snapshot
+                        chains = list(snap["chains"]) if snap else list(self.latest_chains)
 
                     if chains:
                         t0 = time.perf_counter()
                         with self.trade_lock:
                             if self.positions:
-                                self.update_open_positions(chains)
+                                self.update_open_positions(chains, snapshot=snap)
                         t1 = time.perf_counter()
                         self.risk_latency_ms = round((t1 - t0) * 1000.0, 1)
                 except Exception as risk_err:
                     self.log(f"Risk execution worker notice: {risk_err}")
-                time.sleep(0.05)
+                    time.sleep(0.2)
 
         def _mispricing_scanner_worker():
-            """Scans option chains and executes high-conviction statistical trades simultaneously."""
+            """Condition-gated scanner: evaluates strikes lock-free on fresh ticks and commits atomically under trade_lock."""
+            last_scan_seq = 0
             while self.running:
                 try:
-                    self._new_data_event.wait(timeout=0.8)
-                    with self.feed_lock:
-                        chains = list(self.latest_chains)
+                    with self._data_cond:
+                        self._data_cond.wait_for(
+                            lambda: (not self.running) or (self.feed_seq != last_scan_seq),
+                            timeout=1.0
+                        )
+                        if not self.running:
+                            break
+                        if self.feed_seq == last_scan_seq:
+                            continue
+                        last_scan_seq = self.feed_seq
+                        snap = self.latest_snapshot
+                        chains = list(snap["chains"]) if snap else list(self.latest_chains)
 
                     if chains and self.auto_trade:
-                        with self.trade_lock:
-                            can_scan = (len(self.positions) < self.max_positions and self.free_margin >= 2000.0)
-
-                        if can_scan:
-                            t0 = time.perf_counter()
-                            # scan_and_execute_trades uses ThreadPoolExecutor internally and acquires trade_lock
-                            self.scan_and_execute_trades(chains)
-                            t1 = time.perf_counter()
-                            self.scan_latency_ms = round((t1 - t0) * 1000.0, 1)
+                        t0 = time.perf_counter()
+                        self.scan_and_execute_trades(chains, snapshot=snap)
+                        t1 = time.perf_counter()
+                        self.scan_latency_ms = round((t1 - t0) * 1000.0, 1)
                 except Exception as scan_err:
                     self.log(f"Scanner worker notice: {scan_err}")
-                time.sleep(0.5)
+                    time.sleep(0.5)
 
         # Launch background threads
         feed_t = threading.Thread(target=_market_feed_worker, name="MarketFeedWorker", daemon=True)
@@ -2106,22 +2790,23 @@ class LiveQuantPaperTrader:
         scan_t.start()
         self.log("🚀 Multi-Thread Pipeline active: [MarketFeedWorker, RiskExecutionWorker, MispricingScanWorker, DisplayWorker]")
 
-        # Main Thread: Institutional Dashboard Publisher & Telemetry
+        # Main Thread: Lock-Free Dashboard Publisher & Telemetry
         display_interval = max(1.0, float(self.update_interval))
         while self.running:
             try:
                 if session_deadline is not None and time.monotonic() >= session_deadline:
                     self.log("Session runtime limit reached; stopping and exporting report.")
                     self.running = False
-                    self._new_data_event.set()
+                    with self._data_cond:
+                        self._data_cond.notify_all()
                     break
 
                 with self.feed_lock:
                     has_data = bool(self.latest_chains)
 
                 if has_data:
-                    with self.trade_lock:
-                        self.print_terminal_dashboard()
+                    # print_terminal_dashboard copies state in <0.2ms under lock and does all I/O lock-free!
+                    self.print_terminal_dashboard()
                     self.cycle_count += 1
 
             except Exception as iter_err:
@@ -2131,52 +2816,65 @@ class LiveQuantPaperTrader:
 
         self.running = False
         self._new_data_event.set()
+        with self._data_cond:
+            self._data_cond.notify_all()
         time.sleep(0.5)
         self.export_audit_report()
+        with self._db_lock:
+            if getattr(self, "_db_conn", None) is not None:
+                try:
+                    self._db_conn.close()
+                except Exception:
+                    pass
+                self._db_conn = None
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Live NIFTY Options Quant Paper Trader & Accuracy Engine.")
-    parser.add_argument("--symbol", default="NIFTY", help="Underlying index (default: NIFTY)")
-    parser.add_argument("--lot-size", type=int, default=int(os.getenv("NIFTY_LOT_SIZE", "65")), help="Lot size for underlying contracts (default: 65 for NIFTY)")
-    parser.add_argument("--interval", type=int, default=5, help="Loop refresh interval in seconds (default: 5s for rapid live updates)")
-    parser.add_argument("--tp", type=float, default=28.0, help="Take-profit percent (default: 28.0%%)")
-    parser.add_argument("--sl", type=float, default=9.5, help="Stop-loss percent (default: 9.5%%)")
-    parser.add_argument("--capital", type=float, default=2500000.0, help="Total account trading capital in INR (default: ₹25,00,000)")
-    parser.add_argument("--min-mscore", type=float, default=1.2, help="Minimum M-Score to trigger trade (default: 1.2)")
-    parser.add_argument("--max-pos", type=int, default=8, help="Maximum concurrent safety ceiling across all open positions (governed primarily by margin)")
-    parser.add_argument("--duration-hours", type=float, default=6.0, help="Maximum runtime in hours (default: 6.0)")
-    parser.add_argument("--new-session", action="store_true", help="Start with no old positions or P&L while preserving unique trade IDs")
-    parser.add_argument("--allow-stale", action="store_true", help="Allow replay/simulation using database snapshots when NSE live is closed")
-    parser.add_argument("--once", action="store_true", help="Run single scan and export report without continuous loop")
-    parser.add_argument("--no-eod-squareoff", action="store_true", help="Disable automatic 15:25 IST EOD squareoff for off-hours testing/simulation")
-    parser.add_argument("--multi-expiry", action="store_true", default=True, help="Scan across Front-Week and Next-Week expiries simultaneously (default: True)")
-    parser.add_argument("--no-multi-expiry", dest="multi_expiry", action="store_false", help="Restrict scanning strictly to single nearest expiry")
-    parser.add_argument("--max-closed-trades", type=int, default=int(os.getenv("MAX_DAILY_TRADES", "50")), help="Maximum daily closed trades ceiling (default: 50)")
-    parser.add_argument("--target-margin-roi", type=float, default=float(os.getenv("TARGET_MARGIN_ROI", "0.50")), help="Daily profit target percent on total trading margin (default: 0.50%% = ₹10,000 on ₹20L margin)")
-    parser.add_argument("--lots-per-trade", type=int, default=int(os.getenv("LOTS_PER_TRADE", "3")), help="Lots executed per trade position (default: 3 lots = 195 qty for ₹25L capital)")
-    parser.add_argument("--max-daily-loss", type=float, default=float(os.getenv("MAX_DAILY_LOSS", "15000.0")), help="Maximum daily loss limit before circuit breaker halts new entries (default: ₹15,000)")
-    args = parser.parse_args()
+    acquire_process_lock()
+    try:
+        parser = argparse.ArgumentParser(description="Live NIFTY Options Quant Paper Trader & Accuracy Engine.")
+        parser.add_argument("--symbol", default="NIFTY", help="Underlying index (default: NIFTY)")
+        parser.add_argument("--lot-size", type=int, default=int(os.getenv("NIFTY_LOT_SIZE", "65")), help="Lot size for underlying contracts (default: 65 for NIFTY)")
+        parser.add_argument("--interval", type=int, default=4, help="Loop refresh interval in seconds (default: 4s for flicker-free live updates)")
+        parser.add_argument("--tp", type=float, default=28.0, help="Take-profit percent (default: 28.0%%)")
+        parser.add_argument("--sl", type=float, default=9.5, help="Stop-loss percent (default: 9.5%%)")
+        parser.add_argument("--capital", type=float, default=2500000.0, help="Total account trading capital in INR (default: ₹25,00,000)")
+        parser.add_argument("--min-mscore", type=float, default=1.2, help="Minimum M-Score to trigger trade (default: 1.2)")
+        parser.add_argument("--max-pos", type=int, default=8, help="Maximum concurrent safety ceiling across all open positions (governed primarily by margin)")
+        parser.add_argument("--duration-hours", type=float, default=6.0, help="Maximum runtime in hours (default: 6.0)")
+        parser.add_argument("--new-session", action="store_true", help="Start with no old positions or P&L while preserving unique trade IDs")
+        parser.add_argument("--allow-stale", action="store_true", help="Allow replay/simulation using database snapshots when NSE live is closed")
+        parser.add_argument("--once", action="store_true", help="Run single scan and export report without continuous loop")
+        parser.add_argument("--no-eod-squareoff", action="store_true", help="Disable automatic 15:25 IST EOD squareoff for off-hours testing/simulation")
+        parser.add_argument("--multi-expiry", action="store_true", default=True, help="Scan across Front-Week and Next-Week expiries simultaneously (default: True)")
+        parser.add_argument("--no-multi-expiry", dest="multi_expiry", action="store_false", help="Restrict scanning strictly to single nearest expiry")
+        parser.add_argument("--max-closed-trades", type=int, default=int(os.getenv("MAX_DAILY_TRADES", "50")), help="Maximum daily closed trades ceiling (default: 50)")
+        parser.add_argument("--target-margin-roi", type=float, default=float(os.getenv("TARGET_MARGIN_ROI", "0.50")), help="Daily profit target percent on total trading margin (default: 0.50%% = ₹10,000 on ₹20L margin)")
+        parser.add_argument("--lots-per-trade", type=int, default=int(os.getenv("LOTS_PER_TRADE", "3")), help="Lots executed per trade position (default: 3 lots = 195 qty for ₹25L capital)")
+        parser.add_argument("--max-daily-loss", type=float, default=float(os.getenv("MAX_DAILY_LOSS", "15000.0")), help="Maximum daily loss limit before circuit breaker halts new entries (default: ₹15,000)")
+        args = parser.parse_args()
 
-    engine = LiveQuantPaperTrader(
-        symbol=args.symbol,
-        lot_size=args.lot_size,
-        lots_per_trade=args.lots_per_trade,
-        update_interval_sec=args.interval,
-        take_profit_pct=args.tp,
-        stop_loss_pct=args.sl,
-        min_mscore=args.min_mscore,
-        max_positions=args.max_pos,
-        resume_existing=not args.new_session,
-        allow_stale=args.allow_stale,
-        multi_expiry=args.multi_expiry,
-        total_capital=args.capital,
-        no_eod_squareoff=args.no_eod_squareoff,
-        max_closed_trades=args.max_closed_trades,
-        target_margin_roi=args.target_margin_roi,
-        max_daily_loss=args.max_daily_loss
-    )
-    engine.run(once=args.once, max_runtime_hours=args.duration_hours)
+        engine = LiveQuantPaperTrader(
+            symbol=args.symbol,
+            lot_size=args.lot_size,
+            lots_per_trade=args.lots_per_trade,
+            update_interval_sec=args.interval,
+            take_profit_pct=args.tp,
+            stop_loss_pct=args.sl,
+            min_mscore=args.min_mscore,
+            max_positions=args.max_pos,
+            resume_existing=not args.new_session,
+            allow_stale=args.allow_stale,
+            multi_expiry=args.multi_expiry,
+            total_capital=args.capital,
+            no_eod_squareoff=args.no_eod_squareoff,
+            max_closed_trades=args.max_closed_trades,
+            target_margin_roi=args.target_margin_roi,
+            max_daily_loss=args.max_daily_loss
+        )
+        engine.run(once=args.once, max_runtime_hours=args.duration_hours)
+    finally:
+        release_process_lock()
 
 
 if __name__ == "__main__":

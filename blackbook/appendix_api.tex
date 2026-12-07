@@ -1,0 +1,143 @@
+\chapter{REST and WebSocket API Specification}
+\label{app:api}
+
+This appendix provides the full technical specification for the QuantLens FastAPI application programming interface (API), documenting endpoint routes, HTTP verbs, request query/body schemas, and JSON response structures.
+
+\section{System Health and Market State Endpoints}
+
+\subsection{\texttt{GET /api/status}}
+\begin{itemize}
+    \item \textbf{Purpose:} Returns system operational heartbeat, timestamp, and version metadata.
+    \item \textbf{Response (200 OK):}
+\begin{lstlisting}[language=json]
+{
+  "status": "healthy",
+  "engine": "QuantLens Core Engine v2.0",
+  "active_workers": 4,
+  "market_state": "OPEN",
+  "timestamp": "2026-11-03T09:25:14.218540+05:30"
+}
+\end{lstlisting}
+\end{itemize}
+
+\subsection{\texttt{GET /nifty}}
+\begin{itemize}
+    \item \textbf{Purpose:} Ingests real-time spot quote, intraday change, and market breadth for the NIFTY 50 index.
+    \item \textbf{Response (200 OK):}
+\begin{lstlisting}[language=json]
+{
+  "symbol": "NIFTY",
+  "spot_price": 22936.75,
+  "net_change": 84.30,
+  "pct_change": 0.37,
+  "open": 22880.10,
+  "high": 22965.40,
+  "low": 22845.20,
+  "india_vix": 14.82,
+  "breadth": { "advances": 32, "declines": 18 }
+}
+\end{lstlisting}
+\end{itemize}
+
+\section{Econometric and Volatility Services}
+
+\subsection{\texttt{GET /forecast-vol}}
+\begin{itemize}
+    \item \textbf{Query Parameters:} \texttt{horizon} (integer, default: 7), \texttt{lookback} (integer, default: 500).
+    \item \textbf{Purpose:} Estimates Nelson's EGARCH(1,1)-$t$ on historical spot log-returns and returns forward term volatility projections.
+    \item \textbf{Response (200 OK):}
+\begin{lstlisting}[language=json]
+{
+  "model": "EGARCH(1,1)-Student-t",
+  "current_vol_annual": 0.1587,
+  "forecast_term_annual": 0.1642,
+  "horizon_days": 7,
+  "parameters": {
+    "mu": 0.00054, "omega": -0.3214, "beta": 0.9652,
+    "alpha": 0.1418, "gamma": -0.1142, "nu": 6.42
+  },
+  "tci_score": 0.74
+}
+\end{lstlisting}
+\end{itemize}
+
+\subsection{\texttt{GET /regime}}
+\begin{itemize}
+    \item \textbf{Purpose:} Ingests recent spot return and volatility innovations into the 4-state Gaussian HMM and outputs decoded latent state.
+    \item \textbf{Response (200 OK):}
+\begin{lstlisting}[language=json]
+{
+  "regime": 1,
+  "regime_label": "NORMAL_VOL",
+  "confidence": 0.884,
+  "state_probabilities": [0.082, 0.884, 0.028, 0.006],
+  "mean_volatility_annual": 0.1543,
+  "operational_action": "PERMIT_ALL_STRATEGIES"
+}
+\end{lstlisting}
+\end{itemize}
+
+\section{Option Chain and Mispricing Scanner Endpoints}
+
+\subsection{\texttt{GET /option-chain}}
+\begin{itemize}
+    \item \textbf{Query Parameters:} \texttt{expiry} (string, optional), \texttt{strike\_range} (integer, default: 15).
+    \item \textbf{Purpose:} Returns full strike ladder with bids, asks, open interest, Brent-inverted $\sigma_{\mathrm{IV}}$, and analytical BSM Greeks.
+    \item \textbf{Response (200 OK):}
+\begin{lstlisting}[language=json]
+{
+  "spot": 22936.75,
+  "expiry": "2026-11-05",
+  "contracts": [
+    {
+      "strike": 22950.0,
+      "option_type": "call",
+      "ltp": 94.50,
+      "bid": 94.20,
+      "ask": 94.80,
+      "iv": 0.1685,
+      "fair_price": 86.40,
+      "greeks": {
+        "delta": 0.495, "gamma": 0.00032,
+        "theta": -8.45, "vega": 14.80, "rho": 4.10
+      },
+      "oi": 148500,
+      "m_score": 1.48,
+      "classification": "overpriced"
+    }
+  ]
+}
+\end{lstlisting}
+\end{itemize}
+
+\subsection{\texttt{GET /api/risk}}
+\begin{itemize}
+    \item \textbf{Purpose:} Evaluates aggregate portfolio delta neutrality, margin consumption, and Greek sensitivities across open SQLite positions.
+    \item \textbf{Response (200 OK):}
+\begin{lstlisting}[language=json]
+{
+  "status": "COMPLIANT",
+  "underlying_spot": 22936.75,
+  "capital_base": 2500000.0,
+  "cash_buffer_floor": 500000.0,
+  "free_margin": 1450000.0,
+  "margin_used": 550000.0,
+  "greeks": {
+    "portfolio_delta": 4.25,
+    "portfolio_gamma": 0.00185,
+    "portfolio_daily_theta": 485.60,
+    "portfolio_vega": -65.20
+  },
+  "limits": {
+    "delta_neutral_bound": "|Delta| <= 50 NIFTY",
+    "delta_neutral_status": "COMPLIANT"
+  }
+}
+\end{lstlisting}
+\end{itemize}
+
+\section{WebSocket Streaming Channels}
+\subsection{\texttt{WS /ws/market}}
+Provides continuous bi-directional JSON streaming over WebSocket at a 2-second heartbeat interval, transmitting live spot quotes, updated $M$-Scores, execution fill events, and portfolio Greeks directly to the React frontend.
+\newpage
+

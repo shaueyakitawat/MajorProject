@@ -1,0 +1,125 @@
+\chapter{Introduction}
+
+\section{Background and Context}
+Over the past decade, the equity derivatives segment of the National Stock Exchange of India (NSE) has experienced unprecedented exponential growth, establishing India as the largest derivatives marketplace globally by total number of contracts traded. The introduction of weekly index options contracts on the benchmark NIFTY 50 and BANK NIFTY indices, combined with low-cost digital brokerage platforms and rapid smartphone penetration, has catalyzed a surge in retail market participation.
+
+However, this democratization of financial market access has coincided with widespread capital erosion among non-institutional participants. In January 2023, the Securities and Exchange Board of India (SEBI) published a landmark empirical study analyzing the profit-and-loss profiles of individual retail traders in the equity derivatives segment between FY 2019 and FY 2022 \cite{b_sebi}. The study revealed stark findings:
+\begin{enumerate}
+    \item \textbf{Extreme Loss Frequency:} Approximately 93\% of active individual options traders incurred consistent net financial losses after accounting for transaction costs.
+    \item \textbf{Aggregated Capital Destruction:} Over 45 lakh active retail participants lost an aggregate Rs.~1.81 lakh crore (approximately \$22 billion USD) across the 3-year study horizon, with an average net loss exceeding Rs.~1.25 lakh per participant.
+    \item \textbf{Severe Frictions:} Cumulative transaction costs---comprising Securities Transaction Tax (STT), exchange turnover fees, clearing levies, Goods and Services Tax (GST), stamp duties, and brokerage---accounted for an additional 15\% to 28\% drag on total portfolio equity.
+\end{enumerate}
+
+Retail participants predominantly succumb to structural vulnerabilities: unhedged options buying (suffering deterministic theta decay and volatility collapse) or naive unhedged options selling (exposing capital to unbounded left-tail gamma risk). To achieve consistent survival and profitability in high-velocity derivatives markets, quantitative market participants require institutional-grade mathematical modeling that accounts for time-varying volatility, asymmetric tail risk, structural macroeconomic regime shifts, and realistic execution costs.
+
+\section{Problem Statement and the Circularity Trap}
+The foundational theoretical problem addressed in this thesis is the \textit{Circularity Trap} inherent in conventional derivatives analytics. 
+
+In classical continuous-time option pricing theory, the Black-Scholes-Merton (BSM) partial differential equation provides an analytical valuation formula for European options as a function of the underlying price $S$, strike price $K$, time-to-maturity $T$, risk-free rate $r$, continuous dividend yield $q$, and instantaneous return volatility $\sigma$:
+\begin{equation}
+C_{\mathrm{BSM}} = f(S, K, T, r, q, \sigma)
+\end{equation}
+
+In practice, the true future volatility of the underlying index over the contract tenor is unobservable. Commercial trading terminals and retail analytics platforms resolve this unobservability by numerically inverting the BSM equation on current market prices (Last Traded Price, $\mathrm{LTP}$), solving for the Implied Volatility $\sigma_{\mathrm{IV}}$ such that:
+\begin{equation}
+f(S, K, T, r, q, \sigma_{\mathrm{IV}}) - \mathrm{LTP} = 0
+\end{equation}
+
+Having backed out $\sigma_{\mathrm{IV}}$, standard tools re-insert this parameter into the identical BSM equation to calculate ``theoretical fair value'' and risk sensitivities (Greeks):
+\begin{equation}
+\mathrm{Fair\,Value} = f(S, K, T, r, q, \sigma_{\mathrm{IV}}) \equiv \mathrm{LTP}
+\end{equation}
+
+This creates a closed mathematical tautology. By construction, theoretical value always equals the market price, forcing the calculated pricing discrepancy to zero:
+\begin{equation}
+\mathrm{Pricing\,Edge} = \mathrm{Fair\,Value} - \mathrm{LTP} \equiv 0
+\end{equation}
+Consequently, it is mathematically impossible to detect structural mispricings using implied volatility alone. 
+
+Furthermore, implied volatility reflects consensus supply-demand balance, market sentiment, and institutional hedging demand under the risk-neutral probability measure $\mathbb{Q}$, rather than the physical probability measure $\mathbb{P}$. Options market makers systematically charge a premium over physical realized variance---a phenomenon known as the \textit{Variance Risk Premium} (VRP):
+\begin{equation}
+\mathrm{VRP}_t = \sigma_{\mathrm{IV}, t}^2 - \mathbb{E}^{\mathbb{P}}\left[\sigma_{\mathrm{realized}, t:t+\tau}^2 \mid \mathcal{F}_t\right]
+\end{equation}
+Without an independent, robust econometric forecast of the underlying asset's true conditional volatility under the objective physical measure $\mathbb{P}$, market participants cannot determine whether an option contract is fundamentally underpriced or overpriced.
+
+\section{Existing Systems}
+Existing option trading and analytics platforms in the retail and semi-institutional domain fall into three broad categories:
+\begin{enumerate}
+    \item \textbf{Commercial Broker Terminals:} Platforms such as Zerodha Kite, Upstox Pro, and Angel One provide live option chains displaying Last Traded Prices, open interest, and implied volatility backed out from BSM. These terminals offer no econometric forecasting capabilities, leaving traders reliant on visual inspection and arbitrary technical indicators.
+    \item \textbf{Retail Option Screening SaaS Platforms:} Services such as Sensibull and Opstra Option Strategy Builder provide Greeks calculators, multi-leg payoff diagrams, and historical volatility rank/percentile indicators. However, their fair-value calculations remain trapped in the BSM circularity loop, and historical volatility estimates rely on naive 10-day to 30-day rolling standard deviations that lag market shocks.
+    \item \textbf{Academic Research Backtesters:} Academic toolkits (such as Backtrader or PyAlgoTrade) support historical simulation but typically assume frictionless executions at daily closing prices, ignore bid-ask spread crossing, and fail to model India-specific statutory levies such as STT and GST revisions.
+\end{enumerate}
+
+\section{Limitations of Existing Systems}
+Existing derivatives systems suffer from major theoretical and computational deficiencies:
+\begin{itemize}
+    \item \textbf{Circularity in Market-Calibrated Valuation:} Inverting BSM to obtain IV and re-inserting IV enforces $\mathrm{BSM}(\sigma_{\mathrm{IV}}) \equiv \mathrm{LTP}$, preventing independent mispricing detection.
+    \item \textbf{Failure to Model Volatility Clustering:} Naive historical rolling standard deviations assume independent and identically distributed (i.i.d.) returns, ignoring autoregressive conditional heteroskedasticity.
+    \item \textbf{Symmetry Fallacy and Absence of Leverage Effect:} Standard symmetric GARCH(1,1) models treat positive and negative returns equally. In reality, equity indices exhibit a pronounced asymmetric leverage effect ($\gamma < 0$), where market crashes trigger massive volatility expansions compared to rallies of equal magnitude.
+    \item \textbf{Gaussian Innovation Assumptions:} Assuming normal error distributions underestimates extreme tail events by orders of magnitude, causing options sellers to severely misprice out-of-the-money put risk.
+    \item \textbf{Regime Blindness:} Traditional models assume invariant structural parameters. They cannot differentiate between tranquil mean-reverting environments (favorable for short volatility) and explosive tail-risk shocks (where short volatility results in catastrophic ruin).
+    \item \textbf{Statutory Cost Neglect:} Many backtests report gross hypothetical profits while ignoring Indian regulatory transaction levies (STT, NSE turnover charges, SEBI fees, stamp duty, GST), which in reality consume 15\% to 25\% of gross trading gains.
+    \item \textbf{Look-Ahead and Execution Biases:} Academic simulations often assume same-bar closing fills ($15:30$ IST), whereas live execution requires processing signals and filling orders on next-day market open ($09:15$ IST).
+\end{itemize}
+
+\section{Proposed System --- QuantLens}
+To overcome these limitations, this thesis introduces \textbf{QuantLens}: an autonomous quantitative framework that decouples econometric volatility forecasting from market implied volatility.
+
+QuantLens integrates an end-to-end eight-stage pipeline:
+\begin{enumerate}
+    \item \textbf{Stationary Returns Engine:} Computes continuously compounded logarithmic returns and validates covariance stationarity via the Augmented Dickey-Fuller (ADF) test.
+    \item \textbf{Nelson's Asymmetric EGARCH(1,1) Forecaster:} Models log-conditional variance under standardized Student-$t$ innovations, capturing volatility persistence ($\beta$), shock magnitude ($\alpha$), fat-tailed leptokurtosis ($\nu$), and the asymmetric equity leverage effect ($\gamma < 0$).
+    \item \textbf{Closed-Form BSM Pricing \& Greeks:} Implements closed-form BSM valuations incorporating continuous NIFTY dividend yield ($q = 1.25\%$) and exact analytical Greeks ($\Delta, \Gamma, \Theta, \mathcal{V}, \rho$).
+    \item \textbf{Superlinear Brent IV Inversion:} Employs Brent's root-finding method with analytical boundary clamping to recover exact market implied volatilities across all strikes without Vega-induced numerical divergence.
+    \item \textbf{4-State Gaussian Hidden Markov Model Gatekeeper:} Decodes latent market regimes (Low-Vol Grind, Normal Volatility, High Volatility, Extreme Volatility Shock) to modulate portfolio risk and halt naked short options during volatile expansions.
+    \item \textbf{Dimensionless Composite Mispricing $M$-Score:} Normalizes relative VRP edge, price-to-spread ratios, and Greek decay into a bounded $[-3, +3]$ decision metric.
+    \item \textbf{Historically Versioned Indian Cost Engine:} Dynamically applies exact pre- and post-Budget 2024 regulatory schedules (STT, NSE fees, SEBI charges, stamp duties, GST) and half-spread execution slippage.
+    \item \textbf{Asynchronous Execution Desk \& React Terminal:} Decoupled four-thread concurrency architecture with SQLite WAL persistence and an institutional Bloomberg-grade desktop workstation.
+\end{enumerate}
+
+\section{Project Objectives}
+The technical and econometric objectives of the QuantLens project are:
+\begin{enumerate}
+    \item \textbf{Decoupled Econometric Volatility Modeling:} Formulate, estimate, and validate Nelson's EGARCH(1,1) model with Student-$t$ innovations on historical NIFTY 50 return data, proving superior forecast accuracy over standard GARCH(1,1) and rolling historical volatility baselines.
+    \item \textbf{Latent Regime Identification:} Calibrate a 4-state Gaussian Hidden Markov Model using expectation-maximization (Baum-Welch) to infer latent market states and serve as an automated risk gatekeeper.
+    \item \textbf{Robust Numerical IV Inversion:} Engineer a high-throughput root-finding pipeline using Brent's method to invert implied volatility across 120+ active option strikes in under 15 milliseconds.
+    \item \textbf{Composite Mispricing Metric Formulation:} Develop a dimensionless composite $M$-Score combining econometric fair-value discrepancies, Variance Risk Premium, bid-ask spread liquidity, and directional Greek risks.
+    \item \textbf{Portfolio Risk \& Delta Neutrality Controls:} Enforce continuous portfolio delta limits ($|\Delta_{\mathrm{portfolio}}| \le 50.0$), maximum strike margin utilization ($\le 80\%$), and strict cash buffer floors (Rs.~5.0 Lakhs).
+    \item \textbf{Historically Versioned Cost Engine:} Implement an exact regulatory tax calculator that version-switches across effective dates (pre- and post-October 1, 2024 STT hike from $0.0625\%$ to $0.100\%$).
+    \item \textbf{Empirical Backtest and Forward Validation:} Subject the pipeline to a 375-session walk-forward backtest (July 2024 to December 2025) and 60-session forward live paper deployment, validating performance via Deflated Sharpe Ratio, Welch $t$-test, and Monte Carlo ruin simulations.
+    \item \textbf{Institutional Terminal Engineering:} Construct a responsive desktop workstation in React 18, TypeScript, and Tailwind CSS providing multi-workspace financial analytics, live option chains, volatility smiles, and risk dials.
+\end{enumerate}
+
+\section{Scope of the Project}
+The operational and research scope of QuantLens is defined as follows:
+\begin{itemize}
+    \item \textbf{Market Asset:} Equity index derivatives on the NIFTY 50 benchmark index of the National Stock Exchange of India.
+    \item \textbf{Contract Coverage:} European Call (CE) and Put (PE) weekly and monthly options across all liquid strikes ($|\text{Moneyness}| \le 8\%$).
+    \item \textbf{Historical Period:} 375 trading sessions from July 1, 2024 to December 31, 2025 encompassing 346,156 individual option contract quotes.
+    \item \textbf{Forward Testing Scope:} 60 active live market sessions utilizing real-time NSE tick order books.
+    \item \textbf{Capital \& Sizing:} Standardized initial capital base of Rs.~25,00,000.00 ($25.0$ Lakhs) with maximum 3 lots ($195$ units pre-Nov 2024; $75$ units thereafter) per trade leg.
+    \item \textbf{Execution Paradigm:} Next-day market open fill model ($09:15$ IST) to eliminate look-ahead bias, evaluated under paper-trading execution.
+\end{itemize}
+
+\section{Research and Engineering Contributions}
+This thesis provides the following original contributions:
+\begin{enumerate}
+    \item \textbf{Mathematical Resolution of the Circularity Trap:} Demonstrates that replacing market implied volatility with an asymmetric econometric conditional volatility forecast uncovers genuine Variance Risk Premium dislocations.
+    \item \textbf{Empirical Proof of HMM Regime Gatekeeping:} Demonstrates that conditioning option selling on latent Markov states eliminates catastrophic drawdowns during volatile regimes (State 3 Extreme Volatility), raising strategy Profit Factor from $1.19$ to $1.39$.
+    \item \textbf{Dimensionless Composite Dislocation Metric:} Formulates an $M$-Score that normalizes raw price discrepancies by bid-ask spread and penalizes explosive $\Gamma / \mathcal{V}$ ratios near expiration.
+    \item \textbf{Regulatory Taxation Realism in Academic Derivatives Research:} Quantifies the real-world impact of the Finance (No. 2) Act 2024 tax revisions on systematic option strategies, proving that gross edge (+Rs.~8.29 Lakhs) withstands heavy statutory deductions (-Rs.~1.45 Lakhs) to yield net alpha (+Rs.~6.85 Lakhs).
+\end{enumerate}
+
+\section{Report Organization}
+The remainder of this thesis is structured as follows:
+\begin{itemize}
+    \item \textbf{Chapter 2 (Literature Survey):} Reviews theoretical option pricing, GARCH volatility modeling, regime switching, VRP literature, and presents a 6-column comparative literature matrix.
+    \item \textbf{Chapter 3 (System Design \& Methodology):} Details the 8-stage architecture, mathematical derivations of ADF testing, Nelson's EGARCH(1,1)-$t$, closed-form BSM with dividend yield $q=1.25\%$, analytical Greeks, Brent root solver, HMM training, $M$-score derivation, and cost engine equations.
+    \item \textbf{Chapter 4 (System Implementation):} Covers the software stack, 4-worker concurrency model, SQLite schema, REST/WebSocket APIs, React terminal workspaces with annotated screenshots, and the multi-tier testing framework.
+    \item \textbf{Chapter 5 (Results \& Empirical Verification):} Presents the master 375-session backtest, 18-month breakdown, HMM alpha attribution, three research experiments, statistical hypothesis tests (K-S, Welch $t$, DSR, Hansen SPA, Monte Carlo), and the June 4, 2024 election tail event.
+    \item \textbf{Chapter 6 (Conclusion):} Summarizes technical contributions, presents the objectives-versus-achievements matrix, and details project limitations.
+    \item \textbf{Chapter 7 (Future Scope):} Explores deep RL Greek hedging, DCC-GARCH cross-index transmission, Level-3 LOB modeling, and FPGA hardware acceleration.
+    \item \textbf{Chapter 8 (Research Publication):} Details the research manuscript prepared for IEEE transactions.
+    \item \textbf{Appendices A--H:} Comprehensive mathematical notation, model parameters, API specifications, database schema, algorithm pseudocode, unit test benchmarks, user manual, and reproducibility instructions.
+\end{itemize}
+\newpage

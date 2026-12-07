@@ -1,0 +1,110 @@
+\chapter{Core Algorithmic Pseudocode}
+\label{app:algorithms}
+
+This appendix provides formal algorithmic pseudocode representations for the four core quantitative kernels implemented in the QuantLens backend.
+
+\section{Numerical Brent Root-Finding for Implied Volatility}
+Algorithm~\ref{alg:brent_iv} documents the root-inversion procedure used to recover implied volatility from option market prices with analytical arbitrage clamping.
+
+\begin{lstlisting}[language=Python, caption={Brent's Numerical Inversion for Implied Volatility}, label={alg:brent_iv}]
+Algorithm 1: Brent Root-Finding with Boundary Clamping
+Input: S (Spot), K (Strike), T (Time to Expiry), r (Risk-Free Rate), 
+       q (Dividend Yield), P_market (Observed Price), is_call (Boolean)
+Output: sigma_iv (Implied Volatility as decimal float, or None)
+
+1: df_r <- exp(-r * T)
+2: df_q <- exp(-q * T)
+3: if is_call then
+4:     intrinsic <- max(0.0, S * df_q - K * df_r)
+5:     upper_bound <- S * df_q
+6: else
+7:     intrinsic <- max(0.0, K * df_r - S * df_q)
+8:     upper_bound <- K * df_r
+9: end if
+
+10: // Clamping checks for sub-intrinsic and super-ceiling market quotes
+11: if P_market <= intrinsic + 1e-4 then
+12:     return 0.001  // Floor at 0.1 percent volatility
+13: else if P_market >= upper_bound - 1e-4 then
+14:     return 3.000  // Cap at 300 percent volatility
+15: end if
+
+16: define objective(vol):
+17:     return BlackScholesPrice(S, K, T, r, q, vol, is_call) - P_market
+
+18: // Evaluate brackets
+19: f_low <- objective(0.0001)
+20: f_high <- objective(4.0000)
+21: if f_low * f_high > 0 then
+22:     return (f_low > 0) ? 0.001 : 3.000
+23: end if
+
+24: // Execute Brent hybrid root search
+25: sigma_iv <- brentq(objective, a=0.0001, b=4.0000, xtol=1e-5, maxiter=100)
+26: return sigma_iv
+\end{lstlisting}
+
+\section{EGARCH(1,1) Recursive Forward Term Structure Forecast}
+Algorithm~\ref{alg:egarch_forecast} details the recursive forecasting algorithm projecting cumulative volatility across an option's tenor $h$.
+
+\begin{lstlisting}[language=Python, caption={EGARCH Multi-Horizon Term Structure Forecast}, label={alg:egarch_forecast}]
+Algorithm 2: EGARCH(1,1)-t Term Structure Volatility Projection
+Input: log_returns (Series), h (Forecast Horizon in Trading Days), 
+       theta = (mu, omega, alpha, beta, gamma, nu)
+Output: sigma_term (Annualized Cumulative Volatility Forecast)
+
+1: ln_sigma2_current <- compute_filter_terminal_variance(log_returns, theta)
+2: variance_sum <- 0.0
+
+3: for k from 1 to h do
+4:     // Recursive projection of expected log-variance
+5:     geometric_sum <- (1.0 - beta^k) / (1.0 - beta)
+6:     expected_ln_sigma2 <- omega * geometric_sum + (beta^k) * ln_sigma2_current
+7:     // Apply Jensen's inequality exponential transformation
+8:     expected_sigma2_k <- exp(expected_ln_sigma2 + 0.5 * forecast_error_var(k))
+9:     variance_sum <- variance_sum + expected_sigma2_k
+10: end for
+
+11: daily_average_var <- variance_sum / h
+12: sigma_term <- sqrt(daily_average_var * 252.0)  // Annualize
+13: return sigma_term
+\end{lstlisting}
+
+\section{Historically Versioned Statutory Cost Engine}
+Algorithm~\ref{alg:cost_engine} provides the formal logic executed to compute exact regulatory tax deductions.
+
+\begin{lstlisting}[language=Python, caption={Historically Versioned Indian Derivatives Cost Engine}, label={alg:cost_engine}]
+Algorithm 3: Indian Regulatory Transaction Cost Engine
+Input: trade_date, price, qty, side ("BUY" or "SELL"), is_exercise (Boolean)
+Output: FrictionBreakdown (brokerage, stt, nse_fee, sebi_fee, stamp_duty, gst, total)
+
+1: turnover <- price * qty
+2: if turnover <= 0 then return (0, 0, 0, 0, 0, 0, 0) end if
+3: brokerage <- (is_exercise) ? 0.0 : 20.00
+4: is_post_oct_2024 <- (trade_date >= "2024-10-01")
+
+5: // 1. Securities Transaction Tax (STT)
+6: if side == "SELL" then
+7:     stt_rate <- (is_post_oct_2024) ? 0.00100 : 0.000625
+8:     stt <- turnover * stt_rate
+9: else
+10:    stt <- 0.0  // Buy orders exempt from STT in India
+11: end if
+
+12: // 2. NSE Exchange Turnover Fee
+13: nse_rate <- (is_post_oct_2024) ? 0.00035 : 0.00053
+14: nse_fee <- turnover * nse_rate
+
+15: // 3. SEBI Regulatory Fee (Rs. 10 per Crore)
+16: sebi_fee <- turnover * 0.000001
+
+17: // 4. Stamp Duty (Buy side only: 0.003 percent)
+18: stamp_duty <- (side == "BUY" and not is_exercise) ? turnover * 0.00003 : 0.0
+
+19: // 5. Goods and Services Tax (GST: 18 percent)
+20: gst <- 0.18 * (brokerage + nse_fee + sebi_fee)
+
+21: total_friction <- round(brokerage + stt + nse_fee + sebi_fee + stamp_duty + gst, 2)
+22: return (brokerage, stt, nse_fee, sebi_fee, stamp_duty, gst, total_friction)
+\end{lstlisting}
+\newpage

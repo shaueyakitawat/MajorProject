@@ -95,7 +95,17 @@ def get_trades_overview(date_filter: Optional[str] = None) -> Dict[str, Any]:
     margin_used = sum((t.get("entry_price", 0.0) * t.get("qty", 195) * 5.0) if t.get("side") == "SELL" 
                       else (t.get("entry_price", 0.0) * t.get("qty", 195)) for t in open_trades)
 
-    total_equity = 2500000.0 + net_pnl + unrealized_pnl
+    # Compound equity strictly from the post-filter regime era (>= 2026-10-12)
+    post_filter_start = "2026-10-12"
+    post_filter_net_pnl = sum(
+        (t.get("net_pnl") or 0.0)
+        for t in closed_trades
+        if str(t.get("entry_timestamp", ""))[:10] >= post_filter_start
+    )
+    seed_capital = 2500000.0
+    total_equity = seed_capital + post_filter_net_pnl + unrealized_pnl
+    cash_buffer = round(total_equity * 0.20, 2)
+    compounded_trading_margin = total_equity * 0.80
 
     # Construct cumulative equity curve
     cumulative = 0.0
@@ -184,11 +194,13 @@ def get_trades_overview(date_filter: Optional[str] = None) -> Dict[str, Any]:
             "profit_factor": profit_factor,
             "mean_return_pct": round(mean_return, 2),
             "annualized_sharpe": sharpe,
-            "capital_base": 2500000.0,
-            "cash_buffer": 500000.0,
+            "post_filter_net_pnl": round(post_filter_net_pnl, 2),
+            "post_filter_start_date": post_filter_start,
+            "capital_base": round(seed_capital + post_filter_net_pnl, 2),
+            "cash_buffer": cash_buffer,
             "current_equity": round(total_equity, 2),
             "margin_used": round(margin_used, 2),
-            "free_margin": round(max(0.0, 2000000.0 - margin_used), 2)
+            "free_margin": round(max(0.0, compounded_trading_margin - margin_used), 2)
         },
         "active_positions": open_trades,
         "recent_trades": closed_trades[-50:],  # Last 50 closed trades

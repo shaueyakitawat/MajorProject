@@ -50,6 +50,8 @@ class OptionChainFetchError(Exception):
 # Global in-memory caching to avoid hitting API rate limits unnecessarily
 _CHAIN_CACHE: dict[str, tuple[dict, dt.datetime]] = {}
 _CACHE_TTL_SECONDS = int(os.getenv("CHAIN_CACHE_TTL", "5"))
+_SPOT_CACHE: dict[str, tuple[float, dt.datetime]] = {}
+_SPOT_CACHE_TTL_SECONDS = int(os.getenv("SPOT_CACHE_TTL", "15"))
 
 
 def _parse_float(value: Any) -> float | None:
@@ -74,8 +76,13 @@ def _parse_int(value: Any) -> int | None:
 def get_spot_price(symbol: str = "NIFTY") -> float:
     """
     Fetch current real-time spot price for NIFTY 50.
-    Uses yfinance ^NSEI, then SQLite DB snapshot for spot fallback.
+    Uses short-TTL cache, yfinance ^NSEI, then SQLite DB snapshot for spot fallback.
     """
+    now = dt.datetime.now()
+    cached = _SPOT_CACHE.get(symbol)
+    if cached and (now - cached[1]).total_seconds() < _SPOT_CACHE_TTL_SECONDS:
+        return cached[0]
+
     # Fallback to yfinance ^NSEI
     try:
         import yfinance as yf
@@ -84,6 +91,7 @@ def get_spot_price(symbol: str = "NIFTY") -> float:
         if not history.empty and "Close" in history.columns:
             spot = float(history["Close"].iloc[-1])
             if spot > 0:
+                _SPOT_CACHE[symbol] = (spot, now)
                 logger.info(f"NIFTY Spot from yfinance (^NSEI): ₹{spot:.2f}")
                 return spot
     except Exception as exc:
@@ -98,8 +106,10 @@ def get_spot_price(symbol: str = "NIFTY") -> float:
             row = cursor.fetchone()
             conn.close()
             if row and row[0] > 0:
-                logger.info(f"NIFTY Spot from DB Snapshot: ₹{row[0]:.2f}")
-                return float(row[0])
+                val = float(row[0])
+                _SPOT_CACHE[symbol] = (val, now)
+                logger.info(f"NIFTY Spot from DB Snapshot: ₹{val:.2f}")
+                return val
         except Exception as exc:
             logger.warning(f"DB snapshot spot fetch failed: {exc}")
 
@@ -236,6 +246,16 @@ def _load_chain_from_db(symbol: str = "NIFTY", expiry: str | None = None) -> dic
 
 
 _PNSEA_INSTANCE = None
+_DIRECT_HTTP_SESSION = None
+_EXPIRIES_CACHE: dict[str, tuple[list[str], dt.datetime]] = {}
+_HTTP_LOCK = None
+
+def _get_http_lock():
+    global _HTTP_LOCK
+    if _HTTP_LOCK is None:
+        import threading
+        _HTTP_LOCK = threading.Lock()
+    return _HTTP_LOCK
 
 def _get_pnsea_session():
     global _PNSEA_INSTANCE
@@ -253,6 +273,23 @@ def _get_pnsea_session():
             return None
     return _PNSEA_INSTANCE
 
+def _get_direct_http_session():
+    """Persistent thread-safe curl_cffi HTTP/1.1 session with warm NSE cookies."""
+    global _DIRECT_HTTP_SESSION
+    with _get_http_lock():
+        if _DIRECT_HTTP_SESSION is None:
+            from curl_cffi.curl import CurlHttpVersion
+            import curl_cffi.requests as req
+            s_direct = req.Session(impersonate="chrome")
+            s_direct.headers = {
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Accept": "*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+            }
+            s_direct.get("https://www.nseindia.com", http_version=CurlHttpVersion.V1_1, timeout=5)
+            _DIRECT_HTTP_SESSION = s_direct
+        return _DIRECT_HTTP_SESSION
+
 def _format_expiry_for_nse(exp: str | None) -> str | None:
     """Normalize ISO (YYYY-MM-DD) or other formats to NSE DD-Mon-YYYY (e.g. 13-Oct-2026)."""
     if not exp:
@@ -267,13 +304,13 @@ def _format_expiry_for_nse(exp: str | None) -> str | None:
 
 
 def _reset_pnsea_session():
-    global _PNSEA_INSTANCE
+    global _PNSEA_INSTANCE, _DIRECT_HTTP_SESSION
     _PNSEA_INSTANCE = None
+    _DIRECT_HTTP_SESSION = None
 
 
 def _fetch_chain_from_pnsea(symbol: str = "NIFTY", expiry_date: str | None = None, depth: int = 15) -> dict | None:
-    """Fetch live option chain directly from National Stock Exchange (NSE) via persistent session without broker credentials."""
-    import random
+    """Fetch live option chain from NSE: fast HTTP/1.1 persistent session first (~100-300ms), pnsea fallback."""
     import time
 
     df = None
@@ -281,27 +318,110 @@ def _fetch_chain_from_pnsea(symbol: str = "NIFTY", expiry_date: str | None = Non
     live_spot = None
     target_exp = _format_expiry_for_nse(expiry_date)
 
-    for attempt in range(1, 4):
-        nse = _get_pnsea_session()
-        if nse is None:
-            time.sleep(0.5)
-            continue
+    # 1. Fast Primary Path: Persistent HTTP/1.1 curl_cffi session (~100-300ms, avoids pnsea 10s HTTP/2 stall)
+    try:
+        from curl_cffi.curl import CurlHttpVersion
+        now_dt = dt.datetime.now()
+        s_direct = _get_direct_http_session()
 
-        try:
-            if target_exp:
-                df, expiries, live_spot = nse.options.option_chain(symbol, expiry_date=target_exp)
-            else:
-                df, expiries, live_spot = nse.options.option_chain(symbol)
-            if df is not None and not df.empty:
-                break
-        except Exception as exc:
-            _reset_pnsea_session()
-            if attempt < 3:
-                backoff = (attempt * 1.0) + random.uniform(0.1, 0.4)
-                logger.debug(f"Direct NSE fetch attempt {attempt}/3 retry ({exc}). Retrying in {backoff:.1f}s...")
-                time.sleep(backoff)
-            else:
-                logger.info(f"Direct NSE feed currently unavailable ({exc}); falling back to market snapshot.")
+        cached_exp = _EXPIRIES_CACHE.get(symbol)
+        if cached_exp and (now_dt - cached_exp[1]).total_seconds() < 300.0:
+            exp_list = cached_exp[0]
+        else:
+            r_contract = s_direct.get(
+                f"https://www.nseindia.com/api/option-chain-contract-info?symbol={symbol}",
+                http_version=CurlHttpVersion.V1_1, timeout=5
+            )
+            exp_list = r_contract.json().get("expiryDates", []) if r_contract.status_code == 200 else []
+            if exp_list:
+                _EXPIRIES_CACHE[symbol] = (exp_list, now_dt)
+
+        if exp_list:
+            expiries = exp_list
+            curr_exp = target_exp if (target_exp and target_exp in exp_list) else exp_list[0]
+            ts_ms = int(time.time() * 1000)
+            nocache_hdrs = {"Cache-Control": "no-cache, no-store", "Pragma": "no-cache"}
+            raw_data = None
+
+            # 1a. Try NSE NextApi option chain first (bypasses Akamai CDN staleness fastest)
+            try:
+                r_na = s_direct.get(
+                    f"https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi?functionName=getOptionChainData&symbol={symbol}&params=expiryDate={curr_exp}&_={ts_ms}",
+                    headers=nocache_hdrs, http_version=CurlHttpVersion.V1_1, timeout=5
+                )
+                if r_na.status_code == 200:
+                    na_json = r_na.json()
+                    na_rows = na_json.get("data") or []
+                    if na_rows:
+                        live_spot = na_json.get("underlyingValue")
+                        raw_data = na_rows
+                elif r_na.status_code in (401, 403):
+                    _reset_pnsea_session()
+            except Exception:
+                pass
+
+            # 1b. Secondary HTTP/1.1 path: option-chain-v3 with cache-buster timestamp
+            if not raw_data:
+                r_chain = s_direct.get(
+                    f"https://www.nseindia.com/api/option-chain-v3?type=Indices&symbol={symbol}&expiry={curr_exp}&_={ts_ms}",
+                    headers=nocache_hdrs, http_version=CurlHttpVersion.V1_1, timeout=5
+                )
+                if r_chain.status_code == 200:
+                    res_json = r_chain.json()
+                    live_spot = res_json.get("records", {}).get("underlyingValue")
+                    raw_data = res_json.get("filtered", {}).get("data", [])
+                elif r_chain.status_code in (401, 403):
+                    _reset_pnsea_session()
+
+            if raw_data:
+                parsed_rows = []
+                for item in raw_data:
+                    stk = item.get("strikePrice")
+                    ce_data = item.get("CE") or {}
+                    pe_data = item.get("PE") or {}
+                    parsed_rows.append({
+                        "strikePrice": stk,
+                        "CE_lastPrice": ce_data.get("lastPrice", 0.0),
+                        "CE_impliedVolatility": ce_data.get("impliedVolatility", 0.0),
+                        "CE_openInterest": ce_data.get("openInterest", 0),
+                        "CE_totalTradedVolume": ce_data.get("totalTradedVolume", 0),
+                        "CE_bidprice": ce_data.get("buyPrice1") or ce_data.get("bidprice") or 0.0,
+                        "CE_askPrice": ce_data.get("sellPrice1") or ce_data.get("askPrice") or 0.0,
+                        "PE_lastPrice": pe_data.get("lastPrice", 0.0),
+                        "PE_impliedVolatility": pe_data.get("impliedVolatility", 0.0),
+                        "PE_openInterest": pe_data.get("openInterest", 0),
+                        "PE_totalTradedVolume": pe_data.get("totalTradedVolume", 0),
+                        "PE_bidprice": pe_data.get("buyPrice1") or pe_data.get("bidprice") or 0.0,
+                        "PE_askPrice": pe_data.get("sellPrice1") or pe_data.get("askPrice") or 0.0,
+                    })
+                if parsed_rows:
+                    import pandas as pd
+                    df = pd.DataFrame(parsed_rows)
+                    logger.debug(f"Direct NSE HTTP/1.1 feed succeeded | Spot: ₹{live_spot} | Strikes: {len(df)}")
+    except Exception as direct_exc:
+        _reset_pnsea_session()
+        logger.debug(f"Direct NSE HTTP/1.1 feed notice ({direct_exc}); trying pnsea fallback.")
+
+    # 2. Secondary Fallback: pnsea wrapper
+    if df is None or df.empty:
+        for attempt in range(1, 3):
+            nse = _get_pnsea_session()
+            if nse is None:
+                time.sleep(0.3)
+                continue
+            try:
+                if target_exp:
+                    df, expiries, live_spot = nse.options.option_chain(symbol, expiry_date=target_exp)
+                else:
+                    df, expiries, live_spot = nse.options.option_chain(symbol)
+                if df is not None and not df.empty:
+                    break
+            except Exception as exc:
+                _reset_pnsea_session()
+                if attempt < 2:
+                    time.sleep(0.5)
+                else:
+                    logger.debug(f"pnsea fallback unavailable ({exc}).")
 
     if df is None or df.empty:
         return None
@@ -319,6 +439,53 @@ def _fetch_chain_from_pnsea(symbol: str = "NIFTY", expiry_date: str | None = Non
             selected_exp = sorted_expiries[0]
         ttm = calculate_ttm_years(selected_exp)
         r = 0.065
+
+        # Pre-slice df around spot BEFORE running expensive brentq IV + Greeks loops across 100+ deep wings
+        if depth > 0 and "strikePrice" in df.columns and not df.empty:
+            all_st = sorted({s for s in (_parse_float(v) for v in df["strikePrice"]) if s is not None})
+            if all_st:
+                atm_st_pre = min(all_st, key=lambda k: abs(k - spot))
+                atm_idx_pre = all_st.index(atm_st_pre)
+                s_idx = max(0, atm_idx_pre - depth)
+                e_idx = min(len(all_st), atm_idx_pre + depth + 1)
+                allowed_pre = set(all_st[s_idx:e_idx])
+                df = df[df["strikePrice"].apply(lambda v: _parse_float(v) in allowed_pre)]
+
+        # Calibrate per-expiry Put-Call Parity carry rate r from the 3 nearest-ATM strikes
+        # so Call & Put IVs share the exact same synthetic forward F without artificial carry skew.
+        r = 0.065
+        q_parity = 0.0125
+        if spot > 0 and ttm > 0 and not df.empty:
+            import math
+            import statistics
+            parity_samples = []
+            atm_candidates = []
+            for _, row in df.iterrows():
+                st_p = _parse_float(row.get("strikePrice"))
+                if st_p is None or st_p <= 0:
+                    continue
+                c_l = _parse_float(row.get("CE_lastPrice")) or 0.0
+                p_l = _parse_float(row.get("PE_lastPrice")) or 0.0
+                if c_l <= 0 or p_l <= 0:
+                    continue
+                c_b = _parse_float(row.get("CE_bidprice")) or 0.0
+                c_a = _parse_float(row.get("CE_askPrice")) or 0.0
+                p_b = _parse_float(row.get("PE_bidprice")) or 0.0
+                p_a = _parse_float(row.get("PE_askPrice")) or 0.0
+                c_mid = ((c_b + c_a) * 0.5) if (0 < c_b <= c_a and (c_a - c_b) / c_l <= 0.04) else c_l
+                p_mid = ((p_b + p_a) * 0.5) if (0 < p_b <= p_a and (p_a - p_b) / p_l <= 0.04) else p_l
+                atm_candidates.append((abs(st_p - spot), st_p, c_mid, p_mid))
+            atm_candidates.sort(key=lambda x: x[0])
+            df_q = math.exp(-q_parity * ttm)
+            for _, st_p, c_mid, p_mid in atm_candidates[:3]:
+                ke_rt = spot * df_q - (c_mid - p_mid)
+                if ke_rt > 0:
+                    r_cand = -math.log(ke_rt / st_p) / ttm
+                    if -0.12 <= r_cand <= 0.18:
+                        parity_samples.append(r_cand)
+            if parity_samples:
+                med_r = float(statistics.median(parity_samples))
+                r = round(max(-0.08, min(0.15, med_r)), 4)
 
         strikes_dict = {}
         for _, row in df.iterrows():
@@ -445,6 +612,7 @@ def _fetch_chain_from_pnsea(symbol: str = "NIFTY", expiry_date: str | None = Non
             "spotPrice": spot,
             "atm_strike": atm_st,
             "atmStrike": atm_st,
+            "implied_r": r,
             "expiry_date": selected_exp,
             "available_expiries": sorted_expiries,
             "pcr": 1.0,
@@ -471,12 +639,11 @@ def get_full_chain(symbol: str = "NIFTY", expiry_date: str | None = None, depth:
         if (now - cached_time).total_seconds() < _CACHE_TTL_SECONDS:
             return cached_result
 
-    spot = get_spot_price(symbol)
-
-    # Prefer the direct NSE/pnsea feed for live option prices and Greeks.
-    # Broker/API sources remain fallback paths when NSE is temporarily unavailable.
+    # Fetch direct NSE/pnsea feed first (includes real-time NSE spot; avoids redundant slow yfinance calls)
     pnsea_chain = _fetch_chain_from_pnsea(symbol=symbol, expiry_date=expiry_date, depth=depth)
     if pnsea_chain:
+        if pnsea_chain.get("spot_price", 0) > 0:
+            _SPOT_CACHE[symbol] = (float(pnsea_chain["spot_price"]), now)
         _CHAIN_CACHE[cache_key] = (pnsea_chain, now)
         return pnsea_chain
 

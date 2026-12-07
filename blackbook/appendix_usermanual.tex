@@ -1,0 +1,68 @@
+\chapter{Operations Guide and Terminal User Manual}
+\label{app:usermanual}
+
+This appendix provides an operational guide for launching, configuring, and operating the QuantLens institutional terminal and autonomous trading desk.
+
+\section{System Installation and Setup}
+
+\subsection{Prerequisites}
+\begin{itemize}
+    \item Operating System: Linux (Ubuntu 22.04+), macOS 13+, or Windows 11 with WSL2.
+    \item Python: Version 3.10.x or 3.11.x with \texttt{pip} and virtual environment support.
+    \item Node.js: Version 18.x or 20.x LTS with \texttt{npm} package manager.
+    \item Hardware: Minimum 8 GB RAM, 4 CPU cores, 10 GB free disk space.
+\end{itemize}
+
+\subsection{Step-by-Step Installation}
+\begin{enumerate}
+    \item \textbf{Clone Repository and Configure Virtual Environment:}
+\begin{lstlisting}[language=bash]
+git clone https://github.com/QuantLens/QuantLens-Terminal.git
+cd QuantLens-Terminal
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+\end{lstlisting}
+    \item \textbf{Install Frontend Dependencies:}
+\begin{lstlisting}[language=bash]
+cd frontend
+npm install
+npm run build
+cd ..
+\end{lstlisting}
+\end{enumerate}
+
+\section{Launching the QuantLens Ecosystem}
+
+\subsection{1. Start the FastAPI Analytical Backend}
+Launch the backend server with asynchronous Uvicorn workers:
+\begin{lstlisting}[language=bash]
+uvicorn main:app --host 0.0.0.0 --port 8000 --workers 4
+\end{lstlisting}
+The REST API documentation will be accessible at \url{http://localhost:8000/docs}.
+
+\subsection{2. Launch the Autonomous Live Paper Trading Engine}
+To start real-time market data ingestion, continuous Brent IV inversion, and automated trade execution:
+\begin{lstlisting}[language=bash]
+python scripts/live_paper_trader.py --interval 2.0 --capital 2500000
+\end{lstlisting}
+The paper trader runs as a concurrent daemon, logging all trade executions to \texttt{outputs/live\_paper\_trades\_audit.csv} and updating \texttt{data/paper\_trading\_ledger.db}.
+
+\subsection{3. Launch the Institutional React Desktop Terminal}
+In a separate terminal window:
+\begin{lstlisting}[language=bash]
+cd frontend
+npm run dev
+\end{lstlisting}
+Navigate to \url{http://localhost:5173} to interact with the full Bloomberg-grade workstation.
+
+\section{Terminal Navigation and Workspace Operations}
+\begin{itemize}
+    \item \textbf{Market Overview (\texttt{Ctrl + 1}):} Displays real-time NIFTY 50 spot tracking, India VIX, intraday market breadth, and active HMM regime state.
+    \item \textbf{Option Chain (\texttt{Ctrl + 2}):} Renders complete call and put strike ladders, open interest distribution, Brent-inverted $\sigma_{\mathrm{IV}}$, and analytical BSM Greeks.
+    \item \textbf{Mispricing Scanner (\texttt{Ctrl + 3}):} Lists ranked option contracts with $|M| \ge 1.20$. Clicking a row opens the contract detail drawer with bid-ask spread analysis and theoretical fair value comparisons.
+    \item \textbf{Paper Trading Execution Desk (\texttt{Ctrl + 4}):} Monitors active positions, pending orders, execution timestamps, and real-time P\&L.
+    \item \textbf{Risk \& Greek Exposures (\texttt{Ctrl + 5}):} Features the portfolio Delta neutrality meter, aggregate portfolio Gamma, daily Theta decay income, cumulative Vega exposure, margin usage dials, and stress scenario matrices.
+\end{itemize}
+\newpage
+

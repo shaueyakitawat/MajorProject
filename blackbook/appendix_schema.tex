@@ -1,0 +1,100 @@
+\chapter{Database Schema and Data Dictionary}
+\label{app:schema}
+
+This appendix provides the relational database schema, table definitions, indexing strategies, and data dictionary for the SQLite persistence layer (\texttt{data/nifty\_live\_snapshots.db} and \texttt{data/paper\_trading\_ledger.db}).
+
+\section{Database Engine Configuration}
+The SQLite database operates under Write-Ahead Logging (WAL) mode:
+\begin{lstlisting}[language=sql]
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA cache_size = -64000; -- 64MB memory page cache
+\end{lstlisting}
+WAL mode permits concurrent read connections while a background writer process updates transaction logs, guaranteeing zero read-blocking during tick writes.
+
+\section{Table Definitions and DDL}
+
+\subsection{Table \texttt{option\_ticks}}
+Stores raw and aggregated 1-minute intraday tick snapshots ingested from the National Stock Exchange.
+\begin{lstlisting}[language=sql]
+CREATE TABLE IF NOT EXISTS option_ticks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    instrument_key TEXT NOT NULL,
+    symbol TEXT NOT NULL DEFAULT 'NIFTY',
+    strike REAL NOT NULL,
+    option_type TEXT NOT NULL CHECK(option_type IN ('call', 'put', 'CE', 'PE')),
+    expiry TEXT NOT NULL,
+    timestamp DATETIME NOT NULL,
+    open REAL NOT NULL,
+    high REAL NOT NULL,
+    low REAL NOT NULL,
+    close REAL NOT NULL,
+    volume INTEGER NOT NULL DEFAULT 0,
+    oi INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_symbol_ts ON option_ticks(symbol, timestamp);
+CREATE INDEX IF NOT EXISTS idx_inst_ts ON option_ticks(instrument_key, timestamp);
+\end{lstlisting}
+
+\subsection{Table \texttt{trade\_ledger}}
+Maintains the complete audited execution ledger for backtested and live paper-traded orders.
+\begin{lstlisting}[language=sql]
+CREATE TABLE IF NOT EXISTS trade_ledger (
+    trade_id TEXT PRIMARY KEY,
+    entry_date TEXT NOT NULL,
+    exit_date TEXT,
+    instrument TEXT NOT NULL,
+    strike REAL NOT NULL,
+    option_type TEXT NOT NULL,
+    expiry TEXT NOT NULL,
+    side TEXT NOT NULL CHECK(side IN ('BUY', 'SELL')),
+    strategy TEXT NOT NULL,
+    qty INTEGER NOT NULL,
+    entry_price REAL NOT NULL,
+    exit_price REAL,
+    target_price REAL,
+    stop_price REAL,
+    entry_mscore REAL NOT NULL,
+    entry_vrp REAL,
+    regime TEXT NOT NULL,
+    gross_pnl REAL DEFAULT 0.0,
+    friction REAL DEFAULT 0.0,
+    net_pnl REAL DEFAULT 0.0,
+    return_pct REAL DEFAULT 0.0,
+    status TEXT NOT NULL CHECK(status IN ('OPEN', 'CLOSED', 'CANCELLED')),
+    exit_reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_trade_status ON trade_ledger(status);
+CREATE INDEX IF NOT EXISTS idx_trade_entry ON trade_ledger(entry_date);
+\end{lstlisting}
+
+\section{Data Dictionary}
+Table~\ref{tab:data_dict} defines the semantic meanings, source units, and validation constraints for core fields.
+
+\begin{table}[h]
+\centering
+\small
+\caption{QuantLens Persistent Data Dictionary}
+\label{tab:data_dict}
+\begin{tabular}{lllll}
+\toprule
+\textbf{Field Name} & \textbf{Data Type} & \textbf{Unit} & \textbf{Valid Range} & \textbf{Description} \\
+\midrule
+\texttt{instrument\_key} & TEXT & String & Formatted string & Normalized key (e.g., NIFTY24DEC24500CE) \\
+\texttt{strike} & REAL & Index points & $[15000, 35000]$ & Exercise strike price \\
+\texttt{option\_type} & TEXT & Enum & \texttt{call}, \texttt{put} & Contract payoff right \\
+\texttt{timestamp} & DATETIME & ISO-8601 & Valid timestamp & Ingestion timestamp (IST) \\
+\texttt{close} & REAL & INR (Rs.~) & $> 0.0$ & 1-minute bar closing traded price \\
+\texttt{oi} & INTEGER & Contracts & $\ge 0$ & Open interest outstanding \\
+\texttt{entry\_mscore} & REAL & Dimensionless & $[-3.0, +3.0]$ & Composite $M$-Score at execution \\
+\texttt{gross\_pnl} & REAL & INR (Rs.~) & Unbounded & Gross payoff prior to transaction costs \\
+\texttt{friction} & REAL & INR (Rs.~) & $\ge 0.0$ & Audited sum of STT, GST, NSE, and slippage \\
+\texttt{net\_pnl} & REAL & INR (Rs.~) & Unbounded & $\text{Gross P\&L} - \text{Friction}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+\newpage
+

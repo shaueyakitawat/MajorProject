@@ -1,0 +1,56 @@
+\chapter{EGARCH Model Parameters and Residual Diagnostics}
+\label{app:egarch}
+
+This appendix documents the maximum likelihood parameter estimates, standard errors, convergence criteria, and statistical residual diagnostics for the Nelson EGARCH(1,1) model estimated on the NIFTY 50 return series.
+
+\section{Econometric Parameter Estimates}
+Table~\ref{tab:egarch_params} presents the maximum likelihood estimates obtained by fitting Nelson's EGARCH(1,1) specification under standardized Student-$t$ innovations on 500 daily return observations preceding the evaluation window.
+
+\begin{table}[h]
+\centering
+\caption{EGARCH(1,1) Maximum Likelihood Parameter Estimates on NIFTY 50}
+\label{tab:egarch_params}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Parameter} & \textbf{Point Estimate} & \textbf{Standard Error} & \textbf{$t$-Statistic} & \textbf{$p$-Value} \\
+\midrule
+Mean Drift ($\mu$) & $0.00054$ & $0.00031$ & $1.742$ & $0.0815$ \\
+Constant ($\omega$) & $-0.3214$ & $0.0682$ & $-4.713$ & $< 0.0001$ \\
+Persistence ($\beta$) & $0.9652$ & $0.0084$ & $114.90$ & $< 0.0001$ \\
+Magnitude ($\alpha$) & $0.1418$ & $0.0315$ & $4.502$ & $< 0.0001$ \\
+Asymmetric Leverage ($\gamma$) & $-0.1142$ & $0.0297$ & $-3.845$ & $0.00012$ \\
+Student-$t$ DoF ($\nu$) & $6.4215$ & $1.1240$ & $5.713$ & $< 0.0001$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Key Econometric Insights}
+\begin{itemize}
+    \item \textbf{High Volatility Persistence ($\beta = 0.9652$):} The estimated persistence parameter satisfies the covariance stationarity requirement ($|\beta| < 1$). The high magnitude confirms that volatility shocks in the Indian market have an exponential half-life of $\tau_{1/2} = \ln(0.5) / \ln(0.9652) \approx 19.6$ trading days.
+    \item \textbf{Statistically Significant Asymmetric Leverage ($\gamma = -0.1142, p = 0.00012$):} The negative sign establishes that downward return shocks increase future log-variance by $(\alpha - \gamma) = 0.1418 - (-0.1142) = 0.2560$, whereas upward return shocks only increase log-variance by $(\alpha + \gamma) = 0.1418 + (-0.1142) = 0.0276$. Downward market drops exert approximately **$9.3$ times larger impact** on conditional volatility than upward rallies of identical magnitude.
+    \item \textbf{Heavy-Tailed Leptokurtosis ($\nu = 6.42$):} The degrees of freedom parameter $\nu = 6.42$ is significantly lower than infinity ($\nu \to \infty$ for Gaussian), confirming that return innovations exhibit severe fat tails that cannot be captured by standard normal distributions.
+\end{itemize}
+
+\section{Standardized Residual Diagnostics}
+To confirm that the EGARCH(1,1)-$t$ specification successfully eliminated conditional heteroskedasticity, statistical diagnostic tests were applied to the standardized residuals $\hat{z}_t = (r_t - \hat{\mu}) / \hat{\sigma}_t$.
+
+\begin{table}[h]
+\centering
+\caption{Residual Diagnostic Tests on Raw Returns vs. Standardized Residuals}
+\label{tab:residual_diagnostics}
+\begin{tabular}{llrr}
+\toprule
+\textbf{Diagnostic Test} & \textbf{Target Hypothesis} & \textbf{Raw Returns ($r_t$)} & \textbf{Standardized Residuals ($\hat{z}_t$)} \\
+\midrule
+Ljung-Box $Q(10)$ & Autocorrelation in levels & $Q=12.4$ ($p=0.259$) & $Q=9.8$ ($p=0.458$) \\
+Ljung-Box $Q^2(10)$ & Autocorrelation in squared series (ARCH) & \textbf{$Q=148.6$ ($p < 0.0001$)} & \textbf{$Q=8.2$ ($p=0.609$)} \\
+Engle LM Test & Presence of ARCH heteroskedasticity & \textbf{$LM=84.2$ ($p < 0.0001$)} & \textbf{$LM=7.1$ ($p=0.716$)} \\
+Sample Skewness & Asymmetry of empirical distribution & $-0.482$ & $-0.084$ \\
+Sample Kurtosis & Tail heaviness (Normal = 3.0) & $5.842$ (Excess: $2.842$) & $3.612$ (Excess: $0.612$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As shown in Table~\ref{tab:residual_diagnostics}, raw squared returns display massive autoregressive conditional heteroskedasticity ($Q^2 = 148.6, p < 0.0001$). After conditioning on EGARCH(1,1), the Ljung-Box test on squared standardized residuals drops to $Q^2 = 8.2$ ($p = 0.609$), and the Engle LM test is non-significant ($p = 0.716$), proving that all ARCH effects and volatility clustering have been completely absorbed by the model.
+\newpage
+

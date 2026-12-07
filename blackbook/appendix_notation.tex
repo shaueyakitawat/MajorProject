@@ -1,0 +1,75 @@
+\chapter{Mathematical Notation and Nomenclature}
+\label{app:notation}
+
+This appendix provides an exhaustive reference of all mathematical symbols, statistical parameters, and Greek notations utilized throughout this thesis.
+
+\section*{Latin Alphabet Symbols}
+\begin{longtable}{p{2.5cm} p{11.5cm}}
+\toprule
+\textbf{Symbol} & \textbf{Mathematical Definition and Units} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Symbol} & \textbf{Mathematical Definition and Units} \\
+\midrule
+\endhead
+$C$ & European Call option theoretical price (INR) \\
+$P$ & European Put option theoretical price (INR) \\
+$S$ or $S_t$ & Spot price of the underlying NIFTY 50 equity index (index points) \\
+$K$ & Option contract exercise / strike price (index points) \\
+$T$ or $\tau$ & Time to option expiration annualized ($T = \text{days} / 365.25$ or $\text{DTE} / 252$) \\
+$r$ & Continuously compounded annual risk-free interest rate (decimal, e.g., $0.065$) \\
+$q$ & Continuous annual dividend yield of the NIFTY 50 index (decimal, $0.0125$) \\
+$P_t$ & Spot price observation at discrete day or bar $t$ \\
+$r_t$ & Continuously compounded logarithmic return ($r_t = \ln(P_t / P_{t-1})$) \\
+$z_t$ & Standardized innovation shock ($z_t = \epsilon_t / \sigma_t \sim \mathcal{D}_{\nu}(0, 1)$) \\
+$M$ & Dimensionless composite mispricing score ($M \in [-3.0, +3.0]$) \\
+$M_{\mathrm{raw}}$ & Unconstrained composite mispricing dislocation value \\
+$D_{\mathrm{price}}$ & Normalized percentage price deviation ($D_{\mathrm{price}} = 20 \times \delta_{\mathrm{price}}$) \\
+$D_{\mathrm{VRP}}$ & Normalized Variance Risk Premium spread ($D_{\mathrm{VRP}} = 50 \times \delta_{\mathrm{VRP}}$) \\
+$D_{\mathrm{vega}}$ & Directionally scaled Vega component ($\mathrm{sgn}_{\delta} \cdot \min(2.5, \mathcal{V} / 15)$) \\
+$D_{\mathrm{gamma}}$ & Directionally scaled Gamma component ($\mathrm{sgn}_{\delta} \cdot \min(2.5, \Gamma / 0.0003)$) \\
+$S_t$ (HMM) & Latent market volatility regime state at time $t$ ($S_t \in \{0, 1, 2, 3\}$) \\
+$\mathbf{P}$ & Transition probability matrix of the Markov chain ($\mathbf{P} \in \mathbb{R}^{4 \times 4}$) \\
+$P_{ij}$ & Probability of transitioning from state $i$ to state $j$ \\
+$\mathbf{x}_t$ & Observation feature vector for HMM inference ($[r_t, \sigma_{\mathrm{EGARCH}, t}]^T$) \\
+$Q$ & Traded quantity in option contract units ($Q = \text{Lots} \times \text{LotSize}$) \\
+$\mathbb{P}$ & Real-world objective physical probability measure \\
+$\mathbb{Q}$ & Risk-neutral equivalent martingale probability measure \\
+\bottomrule
+\end{longtable}
+
+\section*{Greek Alphabet Symbols}
+\begin{longtable}{p{2.5cm} p{11.5cm}}
+\toprule
+\textbf{Symbol} & \textbf{Mathematical Definition and Units} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Symbol} & \textbf{Mathematical Definition and Units} \\
+\midrule
+\endhead
+$\alpha$ & EGARCH shock magnitude coefficient \\
+$\beta$ & EGARCH conditional log-variance autoregressive persistence coefficient \\
+$\gamma$ & EGARCH asymmetric leverage parameter ($\gamma < 0$ in equity indices) \\
+$\omega$ & EGARCH baseline constant intercept \\
+$\nu$ & Student-$t$ distribution degrees of freedom parameter ($\nu > 2$) \\
+$\sigma_t$ & Instantaneous physical conditional standard deviation at time $t$ \\
+$\sigma_{\mathrm{IV}}$ & Implied volatility backed out from market Last Traded Price (LTP) \\
+$\sigma_{\mathrm{forecast}}$ & Multi-step cumulative forward volatility projected by EGARCH \\
+$\Delta$ (Delta) & First-order spot price sensitivity ($\partial V / \partial S$) \\
+$\Gamma$ (Gamma) & Second-order spot price convexity ($\partial^2 V / \partial S^2$) \\
+$\Theta$ (Theta) & Calendar time decay rate per day ($\partial V / \partial t \times \frac{1}{365}$, INR/day) \\
+$\mathcal{V}$ (Vega) & Volatility sensitivity per 1\% shift ($\partial V / \partial \sigma \times \frac{1}{100}$, INR/1\% vol) \\
+$\rho$ (Rho) & Interest rate sensitivity per 1\% shift ($\partial V / \partial r \times \frac{1}{100}$, INR/1\% rate) \\
+$\Phi(\cdot)$ & Cumulative distribution function (CDF) of the standard normal distribution \\
+$\phi(\cdot)$ & Probability density function (PDF) of the standard normal distribution \\
+$\Gamma(\cdot)$ & Standard Euler Gamma function \\
+$\psi_{\mathrm{TCI}}$ & Timeframe Coherence Index scalar multiplier \\
+$\boldsymbol{\theta}$ & Vector of econometric parameters to be estimated ($\boldsymbol{\theta} \in \mathbb{R}^k$) \\
+$\boldsymbol{\mu}_k$ & Mean observation vector conditional on HMM state $k$ \\
+$\boldsymbol{\Sigma}_k$ & Covariance matrix of observation features conditional on HMM state $k$ \\
+\bottomrule
+\end{longtable}
+\newpage
+

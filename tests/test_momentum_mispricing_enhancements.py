@@ -1,0 +1,767 @@
+"""
+tests/test_momentum_mispricing_enhancements.py
+================================================================================
+Comprehensive verification suite for QuantLens Momentum-Mispricing Enhancements.
+Tests:
+1. Dynamic macro bias reversal from session high/low.
+2. Micro-regime breakdown/breakout classification.
+3. Overvalued Call / Put filtering logic preserving M-Score and RV edge.
+4. Signed position delta and adverse drift status badge logic.
+================================================================================
+"""
+
+import unittest
+from collections import deque
+
+
+class MockTradingEngine:
+    def __init__(self):
+        self.current_spot = 25250.0
+        self.session_open_spot = 25200.0
+        self.session_high_spot = 25300.0
+        self.session_low_spot = 25180.0
+        self.session_vwap = 25260.0
+        self.spot_history = deque(maxlen=180)
+        self.positions = []
+        self.lot_size = 65
+        self.trade_qty = 195  # 3 lots
+        self.min_mscore = 1.2
+
+    @property
+    def spot_drift_15m(self) -> float:
+        if len(self.spot_history) >= 6:
+            return round(float(self.current_spot - self.spot_history[0]), 2)
+        return 0.0
+
+    @property
+    def spot_drift_5m(self) -> float:
+        if len(self.spot_history) >= 60:
+            return round(float(self.current_spot - list(self.spot_history)[-60]), 2)
+        elif len(self.spot_history) >= 6:
+            return round(float(self.current_spot - self.spot_history[0]), 2)
+        return 0.0
+
+    @property
+    def macro_session_bias(self) -> str:
+        if self.current_spot <= 0:
+            return "MACRO_NEUTRAL"
+        open_s = self.session_open_spot if self.session_open_spot > 0 else self.current_spot
+        vwap = self.session_vwap if self.session_vwap > 0 else self.current_spot
+
+        reversal_from_high = (self.session_high_spot - self.current_spot) if self.session_high_spot > 0 else 0.0
+        reversal_from_low = (self.current_spot - self.session_low_spot) if self.session_low_spot > 0 else 0.0
+
+        # 1. Structural Reversal Check: If the market suffered a major intraday reversal (>= 45 pts from high/low)
+        # and has crossed VWAP, update macro session bias to reflect the new prevailing flow
+        if reversal_from_high >= 45.0 and self.current_spot <= (vwap - 3.0):
+            return "MACRO_BEARISH"
+        if reversal_from_low >= 45.0 and self.current_spot >= (vwap + 3.0):
+            return "MACRO_BULLISH"
+
+        prior_drop = (open_s - self.session_low_spot) if self.session_low_spot > 0 else 0.0
+        bull_hurdle = 25.0 if prior_drop >= 35.0 else 15.0
+
+        prior_rally = (self.session_high_spot - open_s) if self.session_high_spot > 0 else 0.0
+        bear_hurdle = 25.0 if prior_rally >= 35.0 else 15.0
+
+        if self.current_spot <= (open_s - bear_hurdle) and self.current_spot <= (vwap + 2.0):
+            return "MACRO_BEARISH"
+        elif self.current_spot >= (open_s + bull_hurdle) and self.current_spot >= (vwap - 2.0):
+            return "MACRO_BULLISH"
+        return "MACRO_NEUTRAL"
+
+    @property
+    def trend_regime(self) -> str:
+        if len(self.spot_history) < 6:
+            return "CHOPPY_NEUTRAL"
+        vwap = self.session_vwap if self.session_vwap > 0 else self.current_spot
+        d15 = self.spot_drift_15m
+        d5 = self.spot_drift_5m
+        macro = self.macro_session_bias
+
+        # 1. Intraday Momentum Breakout / Breakdown Override:
+        if self.current_spot <= (vwap - 8.0) and d15 <= -10.0 and d5 <= -2.0:
+            return "STRONG_BEARISH"
+        if self.current_spot >= (vwap + 8.0) and d15 >= 10.0 and d5 >= 2.0:
+            return "STRONG_BULLISH"
+
+        if macro == "MACRO_BEARISH":
+            if self.current_spot <= (vwap + 4.0) and (d15 <= -10.0 or d5 <= -2.0):
+                return "STRONG_BEARISH"
+            return "CHOPPY_NEUTRAL"
+
+        if macro == "MACRO_BULLISH":
+            if self.current_spot >= (vwap - 4.0) and (d15 >= 10.0 or d5 >= 2.0):
+                return "STRONG_BULLISH"
+            return "CHOPPY_NEUTRAL"
+
+        if self.current_spot >= (vwap + 5.0) and d15 >= 14.0 and d5 >= 0.0:
+            return "STRONG_BULLISH"
+        elif self.current_spot <= (vwap - 5.0) and d15 <= -14.0 and d5 <= 0.0:
+            return "STRONG_BEARISH"
+        else:
+            return "CHOPPY_NEUTRAL"
+
+    @property
+    def net_portfolio_delta(self) -> float:
+        if not self.positions:
+            return 0.0
+        return sum(
+            p.get("delta", 0.3) * (1 if p["side"] == "BUY" else -1) * (p["qty"] / self.lot_size)
+            for p in self.positions
+        )
+
+
+class TestMomentumMispricingEnhancements(unittest.TestCase):
+    def setUp(self):
+        self.engine = MockTradingEngine()
+
+    def test_dynamic_macro_bias_reversal_bearish(self):
+        """Spot rallied morning (+100 pts), but dumped 80 pts from peak and crossed VWAP."""
+        self.engine.session_open_spot = 25200.0
+        self.engine.session_high_spot = 25310.0  # +110 pt morning rally
+        self.engine.session_vwap = 25265.0
+        self.engine.current_spot = 25225.0  # 85 pts from high, below VWAP (25265)
+
+        # Reversal from high is 85 pts >= 45 pts, and spot <= vwap - 3
+        self.assertEqual(self.engine.macro_session_bias, "MACRO_BEARISH")
+
+    def test_dynamic_macro_bias_reversal_bullish(self):
+        """Spot crashed morning (-120 pts), but rebounded 70 pts from low and crossed VWAP."""
+        self.engine.session_open_spot = 25300.0
+        self.engine.session_low_spot = 25150.0  # 150 pt morning dump
+        self.engine.session_vwap = 25200.0
+        self.engine.current_spot = 25235.0  # 85 pts from low, above VWAP (25200)
+
+        # Reversal from low is 85 pts >= 45 pts, and spot >= vwap + 3
+        self.assertEqual(self.engine.macro_session_bias, "MACRO_BULLISH")
+
+    def test_trend_regime_breakdown_detection(self):
+        """Spot is 15 pts below VWAP with -20 drift; must classify as STRONG_BEARISH."""
+        self.engine.session_vwap = 25250.0
+        self.engine.current_spot = 25230.0  # 20 pts below VWAP
+        # Seed spot history with falling trend
+        self.engine.spot_history = deque([25255.0] * 120 + [25235.0] * 30 + [25230.0] * 30, maxlen=180)
+
+        self.assertLessEqual(self.engine.spot_drift_15m, -15.0)
+        self.assertLessEqual(self.engine.spot_drift_5m, -2.0)
+        self.assertEqual(self.engine.trend_regime, "STRONG_BEARISH")
+
+    def test_momentum_aligned_short_call_gate(self):
+        """
+        Verify that shorting overvalued calls is allowed during an intraday breakdown
+        even if the morning was bullish, but strictly rejected if market is rallying.
+        """
+        self.engine.session_open_spot = 25200.0
+        self.engine.session_high_spot = 25280.0
+        self.engine.session_vwap = 25250.0
+
+        # Scenario A: Breakdown underway (spot 25240 <= vwap-3, drift_5m <= -4)
+        self.engine.current_spot = 25240.0
+        self.engine.spot_history = deque([25260.0] * 120 + [25246.0] * 30 + [25240.0] * 30, maxlen=180)
+
+        spot = self.engine.current_spot
+        vwap = self.engine.session_vwap
+        drift_5 = self.engine.spot_drift_5m
+
+        is_intraday_breakdown = (spot <= (vwap - 3.0)) and (drift_5 <= -4.0)
+        self.assertTrue(is_intraday_breakdown)
+
+        # Scenario B: Morning rally continuing (spot 25275 > vwap, drift_5m > 0)
+        self.engine.current_spot = 25275.0
+        self.engine.spot_history = deque([25250.0] * 120 + [25265.0] * 30 + [25275.0] * 30, maxlen=180)
+        spot_b = self.engine.current_spot
+        drift_5_b = self.engine.spot_drift_5m
+        is_breakdown_b = (spot_b <= (vwap - 3.0)) and (drift_5_b <= -4.0)
+        self.assertFalse(is_breakdown_b)
+
+    def test_thesis_preservation_mscore_and_edge_hurdles(self):
+        """Ensure that options WITHOUT statistical mispricing are rejected under all regimes."""
+        # Candidate 1: High momentum, but NO mispricing (M-Score 0.4, Dev 0.8%)
+        bad_cand = {
+            "strike": 25500, "type": "call", "bid": 40.0, "ask": 40.5,
+            "m_score": 0.4, "dev_pct": 0.8, "delta": 0.25, "iv": 0.15, "model_vol": 0.15
+        }
+        # Candidate 2: High mispricing (M-Score 1.85, Dev 4.2%)
+        good_cand = {
+            "strike": 25700, "type": "call", "bid": 62.0, "ask": 62.5,
+            "m_score": 1.85, "dev_pct": 4.2, "delta": 0.20, "iv": 0.19, "model_vol": 0.15
+        }
+
+        min_mscore = 1.2
+        # Candidate filter logic
+        def is_viable_short(c):
+            return (c["m_score"] >= min_mscore or c["dev_pct"] >= 3.5) and c["dev_pct"] >= 2.5
+
+        self.assertFalse(is_viable_short(bad_cand))  # Rejects non-mispriced option!
+        self.assertTrue(is_viable_short(good_cand))   # Accepts mispriced option!
+
+    def test_signed_delta_and_status_badge_accuracy(self):
+        """Verify signed delta and adverse drift status badge formatting."""
+        # Short Call position: contract delta is +0.20
+        pos_short_call = {
+            "trade_id": "TRD-1030", "side": "SELL", "type": "call",
+            "delta": 0.20, "net_pnl": -150.0, "return_pct": -2.4,
+            "convergence_pct": 100.0, "target_hit": False, "spike_shield_active": False
+        }
+        # Signed delta check: SELL CALL should have negative signed delta (-0.20)
+        pos_delta = pos_short_call["delta"] * (1.0 if pos_short_call["side"] == "BUY" else -1.0)
+        self.assertEqual(pos_delta, -0.20)
+
+        # Status badge check: Should NOT say CONVERGED when net_pnl < 0 and return <= -2.0%
+        conv_val = pos_short_call["convergence_pct"]
+        if pos_short_call.get("spike_shield_active"):
+            badge = "🛡️ SPIKE SHIELD"
+        elif pos_short_call.get("net_pnl", 0.0) < 0 and pos_short_call.get("return_pct", 0.0) <= -2.0:
+            badge = "🔴 ADVERSE DRIFT"
+        elif pos_short_call.get("target_hit") or (conv_val >= 70.0 and pos_short_call.get("net_pnl", 0.0) > 0):
+            badge = "🟢 CONVERGED"
+        else:
+            badge = "🔵 ACTIVE"
+
+        self.assertEqual(badge, "🔴 ADVERSE DRIFT")
+
+    def test_time_indexed_drift_and_front_expiry_and_friction_optimizations(self):
+        """Verify time-indexed drift, surface VRP scoring, Front-Week preference, and statutory cost engine."""
+        import time as _t
+        from scripts.live_paper_trader import (
+            LiveQuantPaperTrader,
+            _evaluate_single_option_candidate,
+            estimate_round_trip_friction,
+            is_fee_viable_candidate,
+        )
+        from backend.services.cost_engine import IndianDerivativesCostEngine
+
+        # 1. Verify statutory friction uses post-Oct 2024 Finance Act rates via IndianDerivativesCostEngine
+        fric = estimate_round_trip_friction(entry_price=80.0, exit_price=60.0, side="SELL", qty=195)
+        expected = IndianDerivativesCostEngine.calculate_round_trip_friction(
+            entry_date="2026-11-27", exit_date="2026-11-27", entry_price=80.0, exit_price=60.0, side="SELL", qty=195
+        ).total_friction
+        self.assertEqual(fric, float(expected))
+
+        # 2. Verify weak < 4.2% noise is rejected by candidate evaluator while strong >= 5% passes
+        spot = 25200.0
+        ttm = 4.0 / 365.0
+        # Build synthetic peer smile around 25200
+        chain = []
+        for k in [25000, 25050, 25100, 25150, 25200, 25250, 25300, 25350, 25400]:
+            chain.append({
+                "strike": float(k),
+                "call": {"ltp": 100.0, "iv": 0.14},
+                "put": {"ltp": 100.0, "iv": 0.15},
+            })
+        # Candidate 25300 CALL with only 2% noise (must be rejected)
+        from backend.services.pricing_service import black_scholes_price
+        fair_p = black_scholes_price(spot, 25300.0, ttm, 0.0665, 0.14, "call", 0.0125)
+        noise_ltp = round(fair_p * 1.02, 2)
+        rej = _evaluate_single_option_candidate((
+            25300.0, "call", noise_ltp, noise_ltp - 0.5, noise_ltp + 0.5, 0.144,
+            chain, spot, ttm, 0.0665, 0.0125, 0.14, 0.145, 3, 1.2, 50.0, "03-Dec-2026", True
+        ))
+        self.assertIsNone(rej)
+
+        # Candidate 25300 CALL with strong +8% overpricing (must pass)
+        strong_ltp = round(fair_p * 1.08, 2)
+        acc = _evaluate_single_option_candidate((
+            25300.0, "call", strong_ltp, strong_ltp - 0.5, strong_ltp + 0.5, 0.158,
+            chain, spot, ttm, 0.0665, 0.0125, 0.14, 0.145, 3, 1.2, 50.0, "03-Dec-2026", True
+        ))
+        self.assertIsNotNone(acc)
+        self.assertGreaterEqual(acc["m_score"], 1.2)
+        self.assertGreaterEqual(acc["dev_pct"], 4.2)
+
+        # 3. Verify time-indexed drift rejects mixing 2.5h old bars with 5m window
+        trader = LiveQuantPaperTrader.__new__(LiveQuantPaperTrader)
+        trader.current_spot = 25210.0
+        now_ep = _t.time()
+        trader.spot_history = deque([
+            (now_ep - 7200.0, 25000.0),  # 2h ago (morning open)
+            (now_ep - 900.0, 25150.0),   # Exact 15 mins ago
+            (now_ep - 600.0, 25180.0),
+            (now_ep - 300.0, 25200.0),   # Exact 5 mins ago
+            (now_ep - 5.0, 25208.0),
+            (now_ep, 25210.0),
+        ], maxlen=600)
+        self.assertEqual(trader.spot_drift_5m, 10.0)
+        self.assertEqual(trader.spot_drift_15m, 60.0)
+
+    def test_parity_r_calendar_5m_rv_and_wls_smile(self):
+        """Verify calendar-aligned 5m RV excludes false bar-count inflation and LOO WLS preserves wing slope."""
+        import math
+        import numpy as np
+        import pandas as pd
+        from backend.services.implied_volatility_service import calculate_implied_volatility
+        from backend.services.pricing_service import black_scholes_price
+        from scripts.live_paper_trader import (
+            compute_calendar_aligned_5m_rv,
+            estimate_leave_one_out_surface_volatility,
+        )
+
+        # 1. Calendar-aligned 5m RV separates same-day NSE 74-return grid from overnight gaps
+        day1 = pd.date_range("2026-11-25 09:15", periods=75, freq="5min", tz="Asia/Kolkata")
+        day2 = pd.date_range("2026-11-26 09:15", periods=10, freq="5min", tz="Asia/Kolkata")
+        idx = day1.append(day2)
+        rng = np.random.default_rng(42)
+        intra_rets = rng.normal(0.0, 0.0005, size=len(idx))
+        # Inject a 1.0% overnight gap on the first bar of day2
+        intra_rets[75] = 0.01
+        prices = pd.Series(25000.0 * np.exp(np.cumsum(intra_rets)), index=idx)
+        rv_24h = compute_calendar_aligned_5m_rv(prices)
+        self.assertIsNotNone(rv_24h)
+        # Expected: intraday std ~ 0.0005 * sqrt(252*74) ~ 6.8%, overnight std ~ 0.01 * sqrt(252) ~ 15.87% -> total ~ 17.2%
+        self.assertTrue(0.14 <= rv_24h <= 0.21, f"Unexpected calendar 24h RV: {rv_24h}")
+
+        # 2. LOO WLS linear smile recovers exact wing slope without flat-mean bias
+        spot = 25800.0
+        slope_chain = []
+        # True linear skew on puts: IV(k) = 0.15 - 0.30 * ln(k / spot)
+        for k in [25300, 25350, 25400, 25450, 25500, 25550, 25600, 25650, 25700]:
+            true_iv = 0.15 - 0.30 * math.log(k / spot)
+            slope_chain.append({
+                "strike": float(k),
+                "call": {"ltp": 50.0, "iv": 0.15},
+                "put": {"ltp": 80.0, "iv": true_iv},
+            })
+        # Candidate near left edge (25350): forecast_vol aligned to 0.15 so structural matches ATM
+        surf_iv, peers_n = estimate_leave_one_out_surface_volatility(slope_chain, "put", 25350.0, spot, 0.15)
+        expected_iv = 0.15 - 0.30 * math.log(25350.0 / spot)
+        self.assertGreaterEqual(peers_n, 4)
+        self.assertLess(abs(surf_iv - expected_iv), 0.002)
+
+        # 3. Dynamic parity rate aligns Call & Put IV when carry differs from 6.5%
+        true_r, true_q, ttm = 0.025, 0.0125, 4.0 / 365.0
+        k_atm = 25800.0
+        c_px = black_scholes_price(spot, k_atm, ttm, true_r, 0.15, "call", true_q)
+        p_px = black_scholes_price(spot, k_atm, ttm, true_r, 0.15, "put", true_q)
+        ke_rt = spot * math.exp(-true_q * ttm) - (c_px - p_px)
+        solved_r = -math.log(ke_rt / k_atm) / ttm
+        c_iv = calculate_implied_volatility(spot, k_atm, ttm, solved_r, c_px, "call", true_q)
+        p_iv = calculate_implied_volatility(spot, k_atm, ttm, solved_r, p_px, "put", true_q)
+        self.assertAlmostEqual(solved_r, true_r, places=4)
+        self.assertAlmostEqual(c_iv, p_iv, places=4)
+
+    def test_1dte_protection_stop_cap_and_cooldown(self):
+        """Verify 1-DTE BUY theta shield, BUY 8.5% SL cap, and 600s/65pt cooldown anti-churn."""
+        import time as _t
+        from backend.services.pricing_service import black_scholes_price
+        from scripts.live_paper_trader import (
+            LiveQuantPaperTrader,
+            _evaluate_single_option_candidate,
+            calculate_dynamic_volatility_target_and_stop,
+        )
+
+        # 1. BUY dynamic SL is capped <= 8.5% even in EXTREME_VOL
+        _, _, _, dyn_tp, dyn_sl, _ = calculate_dynamic_volatility_target_and_stop(
+            entry_price=60.0, fair_price=68.0, side="BUY",
+            fused_vol=0.18, tick_vol=0.16, regime="EXTREME_VOL"
+        )
+        self.assertLessEqual(dyn_sl, 8.6)
+        self.assertGreaterEqual(dyn_tp, 25.0)
+
+        # 2. 1-DTE BUY requires >= 8% dislocation & >= 1.40 M-Score (normal -5.5% rejected on 1 DTE)
+        spot = 25800.0
+        ttm_1dte = 0.0034  # ~1.24 days
+        chain = [
+            {"strike": float(k), "call": {"ltp": 60.0, "iv": 0.145}, "put": {"ltp": 60.0, "iv": 0.15}}
+            for k in [25600, 25650, 25700, 25750, 25800, 25850, 25900, 25950, 26000]
+        ]
+        fair_1d = black_scholes_price(spot, 25950.0, ttm_1dte, 0.04, 0.145, "call", 0.0125)
+        mild_ltp = round(fair_1d * 0.945, 2)
+        rej_1d = _evaluate_single_option_candidate((
+            25950.0, "call", mild_ltp, mild_ltp - 0.5, mild_ltp + 0.5, 0.135,
+            chain, spot, ttm_1dte, 0.04, 0.0125, 0.145, 0.145, 3, 1.2, 50.0, "01-Dec-2026", True
+        ))
+        self.assertIsNone(rej_1d)
+
+        # 3. Anti-churn strike cooldown requires 600s win cooldown and >= 65 pt regime shift
+        trader = LiveQuantPaperTrader.__new__(LiveQuantPaperTrader)
+        trader.strike_loss_counts = {}
+        trader.current_spot = 25835.0
+        trader.strike_cooldown = {(25500.0, "put", "01-Dec-2026"): (_t.time() - 400.0, 25800.0)}
+        # 400s elapsed (<600s) and 35 pt move (<65 pts) -> MUST stay in cooldown
+        self.assertTrue(trader.is_strike_in_cooldown(25500.0, "put", "01-Dec-2026"))
+        trader.current_spot = 25870.0  # 70 pt move (>= 65 pts) -> unlocks
+        self.assertFalse(trader.is_strike_in_cooldown(25500.0, "put", "01-Dec-2026"))
+
+    def test_strict_expiry_routing_sell_front_buy_next(self):
+        """Verify multi-expiry routing enforces SELL exclusively on front expiry and BUY on next expiry."""
+        import threading, time as _t
+        from collections import deque
+        from backend.services.pricing_service import black_scholes_price
+        from scripts.live_paper_trader import LiveQuantPaperTrader
+
+        trader = LiveQuantPaperTrader.__new__(LiveQuantPaperTrader)
+        trader.trade_lock = threading.RLock()
+        trader.closed_trades = []
+        trader.positions = []
+        trader.target_profit_amount = 40000.0
+        trader.target_margin_roi = 2.0
+        trader.max_daily_closed_trades = 50
+        trader.max_daily_loss = 15000.0
+        trader.max_positions = 8
+        trader.max_short_positions = 4
+        trader.max_long_positions = 3
+        trader.max_contract_positions = 1
+        trader.max_margin_utilization = 0.80
+        trader.total_capital = 2500000.0
+        trader.max_short_margin = 1600000.0
+        trader.max_long_margin = 400000.0
+        trader.lot_size = 65
+        trader.lots_per_trade = 3
+        trader.trade_qty = 195
+        trader.min_mscore = 1.2
+        trader.max_entry_dev_pct = 50.0
+        trader.min_surface_peers = 3
+        trader.take_profit_pct = 28.0
+        trader.stop_loss_pct = 9.5
+        trader.no_eod_squareoff = True
+        trader.last_vol_update = _t.time()
+        trader.last_trade_entry_epoch = 0.0
+        trader.strike_cooldown = {}
+        trader.strike_loss_counts = {}
+        trader.trade_counter = 100
+        trader._persist_trade = lambda p: None
+        trader.log = lambda msg: None
+
+        spot = 25800.0
+        trader.current_spot = spot
+        trader.session_open_spot = 25750.0
+        trader.session_high_spot = 25820.0
+        trader.session_low_spot = 25740.0
+        trader.session_vwap = 25780.0
+        now_ep = _t.time()
+        trader.spot_history = deque([(now_ep - 900, 25750.0), (now_ep - 300, 25785.0), (now_ep, spot)], maxlen=600)
+        trader.implied_r = 0.05
+        trader.dividend_yield = 0.0125
+        trader.egarch_vol = 0.16
+        trader.atm_iv = 0.16
+        trader.tick_vol = 0.12
+        trader.regime = "NORMAL_VOL"
+
+        from datetime import datetime, timedelta
+        from backend.services.pricing_service import calculate_ttm_years
+        front_exp = (datetime.now() + timedelta(days=3)).strftime("%d-%b-%Y")
+        next_exp = (datetime.now() + timedelta(days=10)).strftime("%d-%b-%Y")
+
+        # Build front (3 DTE) and next (10 DTE) chains where ONLY next expiry has cheap BUY call
+        # and front expiry has NO mispricing while next expiry also has a rich SELL put (must be ignored!)
+        def make_chain(exp, cheap_call_k=None, rich_put_k=None):
+            ttm = calculate_ttm_years(exp)
+            rows = []
+            for k in [25500, 25550, 25600, 25650, 25700, 25750, 25800, 25850, 25900, 25950, 26000, 26050, 26100, 26150, 26200]:
+                c_fair = black_scholes_price(spot, float(k), ttm, 0.05, 0.16, "call", 0.0125)
+                p_fair = black_scholes_price(spot, float(k), ttm, 0.05, 0.16, "put", 0.0125)
+                c_ltp = round(c_fair * (0.85 if k == cheap_call_k else 1.0), 2)
+                p_ltp = round(p_fair * (1.15 if k == rich_put_k else 1.0), 2)
+                c_iv = 0.13 if k == cheap_call_k else 0.16
+                p_iv = 0.195 if k == rich_put_k else 0.16
+                rows.append({
+                    "strike": float(k),
+                    "call": {"ltp": c_ltp, "bid": round(c_ltp - 0.1, 2), "ask": round(c_ltp + 0.1, 2), "iv": c_iv},
+                    "put": {"ltp": p_ltp, "bid": round(p_ltp - 0.1, 2), "ask": round(p_ltp + 0.1, 2), "iv": p_iv},
+                })
+            return {"expiry_date": exp, "implied_r": 0.05, "chain": rows}
+
+        # Front expiry has a cheap 26100 CALL (must NOT BUY in front!)
+        front = make_chain(front_exp, cheap_call_k=26100)
+        # Next expiry has a rich 25500 PUT (must NOT SELL in next!) and a cheap 26200 CALL (MUST BUY in next!)
+        next_c = make_chain(next_exp, cheap_call_k=26200, rich_put_k=25500)
+
+        trader.scan_and_execute_trades([front, next_c], snapshot={
+            "spot": spot, "implied_r": 0.05, "dividend_yield": 0.0125,
+            "egarch_vol": 0.16, "atm_iv": 0.16, "tick_vol": 0.12,
+            "drift_15m": 50.0, "drift_5m": 15.0, "vwap": 25780.0,
+            "trend_regime": "STRONG_BULLISH", "macro_session_bias": "MACRO_BULLISH",
+        })
+        self.assertEqual(len(trader.positions), 1)
+        pos = trader.positions[0]
+        self.assertEqual(pos["side"], "BUY")
+        self.assertEqual(pos["expiry"], next_exp)
+
+    def test_post_filter_capital_compounding(self):
+        """Verify post-filter equity compounding excludes legacy <2026-10-12 churn and never double-counts today."""
+        import sqlite3, tempfile
+        from datetime import datetime
+        from pathlib import Path
+        from unittest.mock import patch
+        import scripts.live_paper_trader as lpt
+
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "test.db"
+            conn = sqlite3.connect(tmp_db)
+            conn.execute("""
+                CREATE TABLE live_paper_trades (
+                    trade_id TEXT PRIMARY KEY, strategy TEXT, instrument TEXT, strike REAL,
+                    option_type TEXT, expiry TEXT, side TEXT, qty INTEGER,
+                    entry_price REAL, current_price REAL, target_price REAL, stop_price REAL,
+                    entry_fair REAL, entry_spot REAL, exit_price REAL, entry_time TEXT,
+                    exit_time TEXT, exit_reason TEXT, gross_pnl REAL, friction_cost REAL,
+                    net_pnl REAL, realized_pnl REAL, return_pct REAL, converged INTEGER,
+                    holding_seconds REAL, status TEXT, entry_timestamp TEXT,
+                    entry_mscore REAL, entry_dev_pct REAL, theoretical_edge REAL, delta REAL
+                )
+            """)
+            # Pre-filter legacy loss (must be excluded)
+            conn.execute("INSERT INTO live_paper_trades (trade_id, side, qty, entry_price, entry_fair, net_pnl, realized_pnl, status, entry_timestamp, instrument, strategy, strike, option_type, expiry) VALUES ('TRD-001','SELL',195,50,45,-99000,-99000,'CLOSED','2026-10-05T10:00:00','NIFTY','RV',25000,'call','07-Oct')")
+            # Prior post-filter profit (+54500)
+            conn.execute("INSERT INTO live_paper_trades (trade_id, side, qty, entry_price, entry_fair, net_pnl, realized_pnl, status, entry_timestamp, instrument, strategy, strike, option_type, expiry) VALUES ('TRD-800','BUY',195,50,55,54500,54500,'CLOSED','2026-11-27T10:00:00','NIFTY','RV',25500,'put','01-Dec')")
+            # Today's profit (+7587.74)
+            conn.execute(f"INSERT INTO live_paper_trades (trade_id, side, qty, entry_price, entry_fair, net_pnl, realized_pnl, status, entry_timestamp, instrument, strategy, strike, option_type, expiry) VALUES ('TRD-1100','BUY',195,50,55,7587.74,7587.74,'CLOSED','{today_str}T10:00:00','NIFTY','RV',26400,'call','08-Dec')")
+            conn.commit()
+            conn.close()
+
+            with patch.object(lpt, "DB_PATH", tmp_db):
+                t = lpt.LiveQuantPaperTrader.__new__(lpt.LiveQuantPaperTrader)
+                prior = t._load_prior_post_filter_pnl("2026-10-12")
+                self.assertAlmostEqual(prior, 54500.0, places=2)
+
+    def test_live_readiness_reconciliation_live_delta_and_sell_quality_gates(self):
+        """Verify exit fill P&L reconciliation, live delta gamma prune, and tightened SELL quality filters."""
+        import threading, time as _t
+        from collections import deque
+        from datetime import datetime, timedelta
+        from backend.services.pricing_service import black_scholes_price, calculate_ttm_years
+        from scripts.live_paper_trader import LiveQuantPaperTrader
+
+        trader = LiveQuantPaperTrader.__new__(LiveQuantPaperTrader)
+        trader.trade_lock = threading.RLock()
+        trader.closed_trades = []
+        trader.positions = []
+        trader.target_profit_amount = 40000.0
+        trader.target_margin_roi = 2.0
+        trader.max_daily_closed_trades = 50
+        trader.max_daily_loss = 15000.0
+        trader.max_positions = 8
+        trader.max_short_positions = 4
+        trader.max_long_positions = 3
+        trader.max_contract_positions = 1
+        trader.max_margin_utilization = 0.80
+        trader.total_capital = 2500000.0
+        trader.max_short_margin = 1600000.0
+        trader.max_long_margin = 400000.0
+        trader.lot_size = 65
+        trader.lots_per_trade = 3
+        trader.trade_qty = 195
+        trader.min_mscore = 1.2
+        trader.max_entry_dev_pct = 50.0
+        trader.min_surface_peers = 3
+        trader.take_profit_pct = 28.0
+        trader.stop_loss_pct = 9.5
+        trader.no_eod_squareoff = True
+        trader.last_vol_update = _t.time()
+        trader.last_trade_entry_epoch = 0.0
+        trader.strike_cooldown = {}
+        trader.strike_loss_counts = {}
+        trader.trade_counter = 200
+        trader.last_short_call_stop_epoch = 0.0
+        trader.last_short_put_stop_epoch = 0.0
+        trader.last_long_call_stop_epoch = 0.0
+        trader.last_long_put_stop_epoch = 0.0
+        trader.positions_history = []
+        trader._persist_trade = lambda p: None
+        trader.log = lambda msg: None
+
+        spot = 25800.0
+        trader.current_spot = spot
+        trader.session_open_spot = 25850.0
+        trader.session_high_spot = 25860.0
+        trader.session_low_spot = 25780.0
+        trader.session_vwap = 25825.0
+        now_ep = _t.time()
+        trader.spot_history = deque([(now_ep - 900, 25850.0), (now_ep - 300, 25820.0), (now_ep, spot)], maxlen=600)
+        trader.implied_r = 0.065
+        trader.dividend_yield = 0.0125
+        trader.egarch_vol = 0.14
+        trader.atm_iv = 0.14
+        trader.tick_vol = 0.12
+        trader.regime = "NORMAL_VOL"
+
+        front_exp = (datetime.now() + timedelta(days=4)).strftime("%d-%b-%Y")
+        ttm = calculate_ttm_years(front_exp)
+
+        # 1. Verify SELL with 5.5% dev (< 6.5% threshold) is REJECTED
+        def build_sell_chain(mult: float, target_k: float, iv_override: float):
+            rows = []
+            for k in [25500, 25550, 25600, 25650, 25700, 25750, 25800, 25850, 25900, 25950, 26000, 26050, 26100, 26150]:
+                c_fair = black_scholes_price(spot, float(k), ttm, 0.065, 0.14, "call", 0.0125)
+                p_fair = black_scholes_price(spot, float(k), ttm, 0.065, 0.14, "put", 0.0125)
+                c_ltp = round(c_fair * (mult if k == target_k else 1.0), 2)
+                c_iv = iv_override if k == target_k else 0.14
+                rows.append({
+                    "strike": float(k),
+                    "call": {"ltp": c_ltp, "bid": round(c_ltp - 0.1, 2), "ask": round(c_ltp + 0.1, 2), "iv": c_iv},
+                    "put": {"ltp": round(p_fair, 2), "bid": round(p_fair - 0.1, 2), "ask": round(p_fair + 0.1, 2), "iv": 0.14},
+                })
+            return {"expiry_date": front_exp, "implied_r": 0.065, "chain": rows}
+
+        # 26000 CALL at ~5.5% overpricing must NOT enter
+        ch_weak = build_sell_chain(1.055, 26000.0, 0.148)
+        trader.scan_and_execute_trades([ch_weak], snapshot={
+            "spot": spot, "implied_r": 0.065, "dividend_yield": 0.0125,
+            "egarch_vol": 0.14, "atm_iv": 0.14, "tick_vol": 0.12,
+            "drift_15m": -25.0, "drift_5m": -8.0, "vwap": 25825.0,
+            "trend_regime": "STRONG_BEARISH", "macro_session_bias": "MACRO_BEARISH",
+        })
+        self.assertEqual(len(trader.positions), 0)
+
+        # 2. Verify live delta update + GAMMA_INVALIDATION_PRUNE + exact exit_fill_price P&L reconciliation
+        # Spot is 75 pts away from 25950 CALL (>45pt distance), but high IV + closer strike pushes |delta| > 0.42
+        spot_close = 25875.0
+        trader.current_spot = spot_close
+        trader.positions = [{
+            "trade_id": "TRD-999", "pair_id": None, "strategy": "RV Short Overvalued (CALL)",
+            "instrument": f"NIFTY 25950 CALL ({front_exp})", "strike": 25950.0, "type": "call",
+            "expiry": front_exp, "side": "SELL", "qty": 195, "entry_price": 70.0,
+            "current_price": 70.0, "target_price": 49.0, "stop_price": 77.0,
+            "catastrophic_stop": 78.75, "dynamic_tp_pct": 30.0, "dynamic_sl_pct": 10.0,
+            "stop_breach_count": 0, "spike_shield_active": False,
+            "entry_fair": 64.0, "entry_spot": 25800.0, "entry_mscore": 1.4, "entry_dev_pct": 9.4,
+            "theoretical_edge": 1170.0, "entry_time": "10:00:00",
+            "entry_timestamp": datetime.now().isoformat(), "entry_epoch": _t.time() - 120.0,
+            "delta": 0.25, "theta": -10.0, "vega": 15.0,
+            "entry_friction": 35.0, "incurred_friction": 35.0, "friction_cost": 35.0,
+            "status": "OPEN",
+        }]
+        ch_gamma = {
+            "expiry_date": front_exp, "implied_r": 0.065, "spot_price": spot_close,
+            "chain": [
+                {"strike": 25950.0, "call": {"ltp": 72.0, "bid": 71.8, "ask": 72.3, "iv": 0.35}, "put": {"ltp": 140.0, "iv": 0.16}},
+                {"strike": 25900.0, "call": {"ltp": 90.0, "iv": 0.20}, "put": {"ltp": 110.0, "iv": 0.16}},
+                {"strike": 26000.0, "call": {"ltp": 55.0, "iv": 0.20}, "put": {"ltp": 170.0, "iv": 0.16}},
+                {"strike": 25850.0, "call": {"ltp": 115.0, "iv": 0.20}, "put": {"ltp": 85.0, "iv": 0.16}},
+                {"strike": 26050.0, "call": {"ltp": 42.0, "iv": 0.20}, "put": {"ltp": 205.0, "iv": 0.16}},
+            ]
+        }
+        trader.update_open_positions([ch_gamma], snapshot={
+            "spot": spot_close, "implied_r": 0.065, "dividend_yield": 0.0125, "egarch_vol": 0.16
+        })
+        # Should have pruned via GAMMA_INVALIDATION_PRUNE from live delta > 0.42
+        self.assertEqual(len(trader.positions), 0)
+        self.assertEqual(len(trader.closed_trades), 1)
+        closed = trader.closed_trades[0]
+        self.assertIn("GAMMA_INVALIDATION_PRUNE", closed["exit_reason"])
+        # Exit fill price = min(ask=72.3, ltp+0.10=72.10) = 72.10; gross_pnl MUST equal (70.0 - 72.10) * 195 = -409.50
+        self.assertAlmostEqual(closed["exit_price"], 72.10, places=2)
+        self.assertAlmostEqual(closed["gross_pnl"], (70.0 - 72.10) * 195, places=2)
+        self.assertAlmostEqual(closed["net_pnl"], closed["gross_pnl"] - closed["friction_cost"], places=2)
+
+    def test_oms_execution_hooks_entry_rejection_and_fill_override(self):
+        """Verify on_entry_signal and on_exit_signal wrapper hooks safely handle rejection and real fill prices."""
+        import threading, time as _t
+        from collections import deque
+        from datetime import datetime, timedelta
+        from backend.services.pricing_service import black_scholes_price, calculate_ttm_years
+        from scripts.live_paper_trader import LiveQuantPaperTrader
+
+        def _base_trader():
+            tr = LiveQuantPaperTrader.__new__(LiveQuantPaperTrader)
+            tr.trade_lock = threading.RLock()
+            tr.closed_trades = []
+            tr.positions = []
+            tr.target_profit_amount = 40000.0
+            tr.target_margin_roi = 2.0
+            tr.max_daily_closed_trades = 50
+            tr.max_daily_loss = 15000.0
+            tr.max_positions = 8
+            tr.max_short_positions = 4
+            tr.max_long_positions = 3
+            tr.max_contract_positions = 1
+            tr.max_margin_utilization = 0.80
+            tr.total_capital = 2500000.0
+            tr.max_short_margin = 1600000.0
+            tr.max_long_margin = 400000.0
+            tr.lot_size = 65
+            tr.lots_per_trade = 3
+            tr.trade_qty = 195
+            tr.min_mscore = 1.2
+            tr.max_entry_dev_pct = 50.0
+            tr.min_surface_peers = 3
+            tr.take_profit_pct = 28.0
+            tr.stop_loss_pct = 9.5
+            tr.no_eod_squareoff = True
+            tr.last_vol_update = _t.time()
+            tr.last_trade_entry_epoch = 0.0
+            tr.strike_cooldown = {}
+            tr.strike_loss_counts = {}
+            tr.trade_counter = 300
+            tr.last_short_call_stop_epoch = 0.0
+            tr.last_short_put_stop_epoch = 0.0
+            tr.last_long_call_stop_epoch = 0.0
+            tr.last_long_put_stop_epoch = 0.0
+            tr._persist_trade = lambda p: None
+            tr.log = lambda msg: None
+            tr.symbol = "NIFTY"
+            spot = 25800.0
+            tr.current_spot = spot
+            tr.session_open_spot = 25750.0
+            tr.session_high_spot = 25820.0
+            tr.session_low_spot = 25740.0
+            tr.session_vwap = 25780.0
+            now_ep = _t.time()
+            tr.spot_history = deque([(now_ep - 900, 25750.0), (now_ep - 300, 25785.0), (now_ep, spot)], maxlen=600)
+            tr.implied_r = 0.05
+            tr.dividend_yield = 0.0125
+            tr.egarch_vol = 0.16
+            tr.atm_iv = 0.16
+            tr.tick_vol = 0.12
+            tr.regime = "NORMAL_VOL"
+            return tr
+
+        front_exp = (datetime.now() + timedelta(days=3)).strftime("%d-%b-%Y")
+        next_exp = (datetime.now() + timedelta(days=10)).strftime("%d-%b-%Y")
+        spot = 25800.0
+
+        def make_chain(exp, cheap_call_k=None):
+            ttm = calculate_ttm_years(exp)
+            rows = []
+            for k in [25500, 25550, 25600, 25650, 25700, 25750, 25800, 25850, 25900, 25950, 26000, 26050, 26100, 26150, 26200]:
+                c_fair = black_scholes_price(spot, float(k), ttm, 0.05, 0.16, "call", 0.0125)
+                p_fair = black_scholes_price(spot, float(k), ttm, 0.05, 0.16, "put", 0.0125)
+                c_ltp = round(c_fair * (0.85 if k == cheap_call_k else 1.0), 2)
+                rows.append({
+                    "strike": float(k),
+                    "call": {"ltp": c_ltp, "bid": round(c_ltp - 0.1, 2), "ask": round(c_ltp + 0.1, 2), "iv": 0.13 if k == cheap_call_k else 0.16},
+                    "put": {"ltp": round(p_fair, 2), "bid": round(p_fair - 0.1, 2), "ask": round(p_fair + 0.1, 2), "iv": 0.16},
+                })
+            return {"expiry_date": exp, "implied_r": 0.05, "chain": rows}
+
+        chains = [make_chain(front_exp), make_chain(next_exp, cheap_call_k=26200)]
+        snap = {
+            "spot": spot, "implied_r": 0.05, "dividend_yield": 0.0125,
+            "egarch_vol": 0.16, "atm_iv": 0.16, "tick_vol": 0.12,
+            "drift_15m": 50.0, "drift_5m": 15.0, "vwap": 25780.0,
+            "trend_regime": "STRONG_BULLISH", "macro_session_bias": "MACRO_BULLISH",
+        }
+
+        # 1. REJECTED hook must abort position creation
+        t_rej = _base_trader()
+        t_rej.on_entry_signal = lambda order: {"status": "REJECTED", "reason": "MARGIN_FREEZE"}
+        t_rej.scan_and_execute_trades(chains, snapshot=snap)
+        self.assertEqual(len(t_rej.positions), 0)
+
+        # 2. FILLED override must update entry_price, broker_order_id, and exit_price on close
+        t_ok = _base_trader()
+        t_ok.on_entry_signal = lambda order: {"status": "FILLED", "filled_price": 75.50, "filled_qty": order["qty"], "broker_order_id": "OMS-42"}
+        t_ok.on_exit_signal = lambda order: {"status": "FILLED", "filled_price": 68.00}
+        t_ok.scan_and_execute_trades(chains, snapshot=snap)
+        self.assertEqual(len(t_ok.positions), 1)
+        pos = t_ok.positions[0]
+        self.assertEqual(pos["entry_price"], 75.50)
+        self.assertEqual(pos["broker_order_id"], "OMS-42")
+        # Force BUYER_MOMENTUM_STOP_CUT by passing matured position + crashed price
+        pos["entry_epoch"] = _t.time() - 60.0
+        chains_crash = make_chain(next_exp)
+        for row in chains_crash["chain"]:
+            if row["strike"] == 26200.0:
+                row["call"]["ltp"] = 67.0
+                row["call"]["bid"] = 66.8
+                row["call"]["ask"] = 67.2
+        t_ok.update_open_positions([chains[0], chains_crash], snapshot=snap)
+        self.assertEqual(len(t_ok.positions), 0)
+        self.assertEqual(t_ok.closed_trades[0]["exit_price"], 68.00)
+        self.assertAlmostEqual(t_ok.closed_trades[0]["gross_pnl"], (68.00 - 75.50) * pos["qty"], places=2)
+
+
+if __name__ == "__main__":
+    unittest.main()
