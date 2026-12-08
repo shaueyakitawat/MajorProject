@@ -762,6 +762,112 @@ class TestMomentumMispricingEnhancements(unittest.TestCase):
         self.assertEqual(t_ok.closed_trades[0]["exit_price"], 68.00)
         self.assertAlmostEqual(t_ok.closed_trades[0]["gross_pnl"], (68.00 - 75.50) * pos["qty"], places=2)
 
+    def test_next_expiry_buy_allowed_on_tuesday_and_after_1315(self):
+        """Verify BUY in next expiry is allowed on Tuesday & after 13:15 IST while single-expiry BUY stays blocked."""
+        import threading, time as _t
+        from collections import deque
+        from datetime import datetime, timedelta
+        from unittest.mock import patch
+        import scripts.live_paper_trader as lpt
+        from backend.services.pricing_service import black_scholes_price, calculate_ttm_years
+
+        tue_afternoon = datetime(2026, 12, 8, 13, 30, 0)  # Tuesday 13:30 IST
+
+        class _FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return tue_afternoon if tz is None else tue_afternoon.replace(tzinfo=tz)
+
+        def _make_trader():
+            t = lpt.LiveQuantPaperTrader.__new__(lpt.LiveQuantPaperTrader)
+            t.trade_lock = threading.RLock()
+            t.closed_trades = []
+            t.positions = []
+            t.target_profit_amount = 40000.0
+            t.target_margin_roi = 2.0
+            t.max_daily_closed_trades = 50
+            t.max_daily_loss = 15000.0
+            t.max_positions = 8
+            t.max_short_positions = 4
+            t.max_long_positions = 3
+            t.max_contract_positions = 1
+            t.max_margin_utilization = 0.80
+            t.total_capital = 2500000.0
+            t.max_short_margin = 1600000.0
+            t.max_long_margin = 400000.0
+            t.lot_size = 65
+            t.lots_per_trade = 3
+            t.trade_qty = 195
+            t.min_mscore = 1.2
+            t.max_entry_dev_pct = 50.0
+            t.min_surface_peers = 3
+            t.take_profit_pct = 28.0
+            t.stop_loss_pct = 9.5
+            t.no_eod_squareoff = False
+            t.last_vol_update = _t.time()
+            t.last_trade_entry_epoch = 0.0
+            t.strike_cooldown = {}
+            t.strike_loss_counts = {}
+            t.trade_counter = 300
+            t._persist_trade = lambda p: None
+            t.log = lambda msg: None
+            spot = 25800.0
+            t.current_spot = spot
+            t.session_open_spot = 25750.0
+            t.session_high_spot = 25820.0
+            t.session_low_spot = 25740.0
+            t.session_vwap = 25780.0
+            now_ep = _t.time()
+            t.spot_history = deque([(now_ep - 900, 25750.0), (now_ep - 300, 25785.0), (now_ep, spot)], maxlen=600)
+            t.implied_r = 0.05
+            t.dividend_yield = 0.0125
+            t.egarch_vol = 0.16
+            t.atm_iv = 0.16
+            t.tick_vol = 0.12
+            t.regime = "NORMAL_VOL"
+            return t
+
+        spot = 25800.0
+        front_exp = (datetime.now() + timedelta(days=3)).strftime("%d-%b-%Y")
+        next_exp = (datetime.now() + timedelta(days=10)).strftime("%d-%b-%Y")
+
+        def make_chain(exp, cheap_call_k=None):
+            ttm = calculate_ttm_years(exp)
+            rows = []
+            for k in [25500, 25550, 25600, 25650, 25700, 25750, 25800, 25850, 25900, 25950, 26000, 26050, 26100, 26150, 26200]:
+                c_fair = black_scholes_price(spot, float(k), ttm, 0.05, 0.16, "call", 0.0125)
+                p_fair = black_scholes_price(spot, float(k), ttm, 0.05, 0.16, "put", 0.0125)
+                c_ltp = round(c_fair * (0.85 if k == cheap_call_k else 1.0), 2)
+                c_iv = 0.13 if k == cheap_call_k else 0.16
+                rows.append({
+                    "strike": float(k),
+                    "call": {"ltp": c_ltp, "bid": round(c_ltp - 0.1, 2), "ask": round(c_ltp + 0.1, 2), "iv": c_iv},
+                    "put": {"ltp": round(p_fair, 2), "bid": round(p_fair - 0.1, 2), "ask": round(p_fair + 0.1, 2), "iv": 0.16},
+                })
+            return {"expiry_date": exp, "implied_r": 0.05, "chain": rows}
+
+        snap = {
+            "spot": spot, "implied_r": 0.05, "dividend_yield": 0.0125,
+            "egarch_vol": 0.16, "atm_iv": 0.16, "tick_vol": 0.12,
+            "drift_15m": 50.0, "drift_5m": 15.0, "vwap": 25780.0,
+            "trend_regime": "STRONG_BULLISH", "macro_session_bias": "MACRO_BULLISH",
+        }
+
+        front_neutral = make_chain(front_exp)
+        next_cheap = make_chain(next_exp, cheap_call_k=26200)
+        single_cheap = make_chain(front_exp, cheap_call_k=26200)
+
+        with patch.object(lpt, "datetime", _FrozenDatetime):
+            t_multi = _make_trader()
+            t_multi.scan_and_execute_trades([front_neutral, next_cheap], snapshot=snap)
+            self.assertEqual(len(t_multi.positions), 1)
+            self.assertEqual(t_multi.positions[0]["side"], "BUY")
+            self.assertEqual(t_multi.positions[0]["expiry"], next_exp)
+
+            t_single = _make_trader()
+            t_single.scan_and_execute_trades([single_cheap], snapshot=snap)
+            self.assertEqual(len(t_single.positions), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -82,7 +82,7 @@ export const MispricingScannerWorkspace: React.FC = () => {
     return true;
   });
 
-  filtered.sort((a, b) => b[sortField] - a[sortField]);
+  filtered.sort((a, b) => (b[sortField] ?? 0) - (a[sortField] ?? 0));
 
   // Render Charts
   useEffect(() => {
@@ -117,7 +117,7 @@ export const MispricingScannerWorkspace: React.FC = () => {
           x: c.liquidityScore,
           y: c.deviation,
           color: c.signal === 'overpriced' ? '#ff5252' : '#00e676',
-          size: Math.max(3, Math.min(8, c.oi / 20000))
+          size: Math.max(3, Math.min(8, (c.oi || 0) / 20000))
         }));
         ChartEngine.renderScatter(scatter2Ref.current, pts, {
           xLabel: 'Liquidity Score (0-100)',
@@ -255,7 +255,7 @@ export const MispricingScannerWorkspace: React.FC = () => {
                     <td className="tabular text-amber font-bold">{c.vrp ? `${(c.vrp * 100).toFixed(2)}%` : '--'}</td>
                     <td className="tabular text-amber font-bold">{c.mScore ? `${c.mScore >= 0 ? '+' : ''}${c.mScore.toFixed(2)}σ` : '--'}</td>
                     <td className="tabular">{c.zScore ? `${c.zScore >= 0 ? '+' : ''}${c.zScore.toFixed(2)}σ` : '--'}</td>
-                    <td className="tabular">{c.oi.toLocaleString('en-IN')}</td>
+                    <td className="tabular">{c.oi != null && c.oi > 0 ? c.oi.toLocaleString('en-IN') : '--'}</td>
                     <td className="tabular text-muted">₹{c.spread.toFixed(2)}</td>
                     <td><span className="badge-liq text-bull font-bold">{c.liquidityClass}</span></td>
                     <td>

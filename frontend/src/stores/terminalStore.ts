@@ -94,7 +94,7 @@ export const useTerminalStore = create<TerminalState>((set) => ({
     regimeConfidence: 0.84,
     atmStrike: 22950,
     timestamp: new Date().toISOString(),
-    source: 'NSE LIVE (pnsea)',
+    source: 'NSE LIVE (MOFSL)',
     feedMode: 'NSE_LIVE',
     isSimulated: false,
   },

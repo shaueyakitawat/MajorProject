@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .env
+token.json
 *.wal
 *.shm
 data/*.csv

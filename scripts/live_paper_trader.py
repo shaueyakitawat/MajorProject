@@ -35,6 +35,7 @@ from backend.services.pricing_service import black_scholes_price, calculate_gree
 from backend.services.regime_service import classify_volatility_regime
 from backend.services.mispricing_service import detect_mispricing
 from backend.services.cost_engine import IndianDerivativesCostEngine
+from backend.services.debug_log_service import log_trade_event
 
 OUTPUT_DIR = PROJECT_ROOT / "outputs"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -488,9 +489,11 @@ class LiveQuantPaperTrader:
         max_daily_loss: float | None = None,
         on_entry_signal=None,
         on_exit_signal=None,
+        feed_source: str | None = None,
     ):
         self.on_entry_signal = on_entry_signal
         self.on_exit_signal = on_exit_signal
+        self.feed_source = (feed_source or os.getenv("DATA_FEED_SOURCE", "mofsl")).strip().lower()
         self.symbol = symbol
         self.lot_size = lot_size
         self.lots_per_trade = lots_per_trade if lots_per_trade is not None else int(os.getenv("LOTS_PER_TRADE", "3"))
@@ -1240,10 +1243,12 @@ class LiveQuantPaperTrader:
     def fetch_market_state(self) -> list[dict] | None:
         """Fetch live spot and option chains across multiple maturities (Front-Week & Next-Week) and calculate all parameters in real time."""
         try:
+            feed_src = getattr(self, "feed_source", None)
+            chain_depth = max(5, int(os.getenv("LIVE_CHAIN_DEPTH", "8")))
             if self.multi_expiry:
-                chains = get_multi_expiry_chains(self.symbol, num_expiries=2, depth=25, force_refresh=True)
+                chains = get_multi_expiry_chains(self.symbol, num_expiries=2, depth=chain_depth, force_refresh=True, feed_source=feed_src)
             else:
-                ch = get_full_chain(self.symbol, force_refresh=True)
+                ch = get_full_chain(self.symbol, depth=chain_depth, force_refresh=True, feed_source=feed_src)
                 chains = [ch] if ch else []
 
             if not chains or not chains[0].get("chain"):
@@ -1256,8 +1261,8 @@ class LiveQuantPaperTrader:
             is_market_hours = is_weekday and ((now_dt.hour == 9 and now_dt.minute >= 15) or (10 <= now_dt.hour < 15) or (now_dt.hour == 15 and now_dt.minute <= 30))
             allow_stale = self.allow_stale or (not is_market_hours)
 
-            if source != "nse_live" and not allow_stale:
-                self.log(f"⏸️ [DATA QUALITY] Live NSE session active; waiting for fresh nse_live tick (got {source})")
+            if source not in ("nse_live", "mofsl_live") and not allow_stale:
+                self.log(f"⏸️ [DATA QUALITY] Live NSE session active; waiting for fresh live tick (got {source})")
                 return None
 
             timestamp = primary_chain.get("timestamp")
@@ -1559,6 +1564,7 @@ class LiveQuantPaperTrader:
                     if isinstance(resp, dict):
                         status = str(resp.get("status", "")).upper()
                         if status in ("REJECTED", "FAILED", "CANCELLED"):
+                            log_trade_event("OMS_ENTRY_REJECTED", {"side": side, "strike": cand["strike"], "type": cand["type"], "expiry": cand["expiry"], "response": resp})
                             self.log(f"⚠️ [EXECUTION REJECTED] {side} {cand['strike']} {cand['type']} rejected by OMS hook: {resp.get('reason', status)}")
                             return False, init_price, init_qty, None
                         fill_p = float(resp.get("filled_price") or init_price)
@@ -1566,6 +1572,7 @@ class LiveQuantPaperTrader:
                         oid = resp.get("broker_order_id")
                         return True, round(fill_p, 2), max(1, fill_q), str(oid) if oid else None
                 except Exception as hook_err:
+                    log_trade_event("OMS_HOOK_ERROR", {"side": side, "strike": cand["strike"], "type": cand["type"], "expiry": cand["expiry"], "error": str(hook_err)})
                     self.log(f"⚠️ [EXECUTION HOOK ERROR] {side} {cand['strike']} {cand['type']}: {hook_err}")
                     return False, init_price, init_qty, None
                 return True, init_price, init_qty, None
@@ -1751,6 +1758,7 @@ class LiveQuantPaperTrader:
                     )
                     self.positions.append(position)
                     self._persist_trade(position)
+                    log_trade_event("TRADE_OPEN", dict(position))
                     used_contracts.add((c_sell["strike"], c_sell["type"], c_sell["expiry"]))
                     existing_counts[(c_sell["strike"], c_sell["type"], c_sell["expiry"])] = existing_counts.get((c_sell["strike"], c_sell["type"], c_sell["expiry"]), 0) + 1
                     current_shorts += 1
@@ -1767,11 +1775,12 @@ class LiveQuantPaperTrader:
                     )
                     break
 
-            # STRATEGY 2: OUTRIGHT UNDERVALUED LONG ARBITRAGE (BUY Cheap Premium strictly in Next Expiry; halted Tuesdays & after 13:15 IST)
-            buy_window_open = self.no_eod_squareoff or (
+            # STRATEGY 2: OUTRIGHT UNDERVALUED LONG ARBITRAGE (BUY Cheap Premium in Next Expiry anytime during session; front/near-expiry halted Tuesdays & after 13:15 IST)
+            near_buy_window_open = self.no_eod_squareoff or (
                 now_dt.weekday() != 1 and (now_dt.hour < 13 or (now_dt.hour == 13 and now_dt.minute < 15))
             )
             has_next_expiry = len(chains_list) > 1
+            buy_window_open = has_next_expiry or near_buy_window_open
             if (
                 buy_window_open
                 and len(self.positions) < self.max_positions
@@ -1784,7 +1793,7 @@ class LiveQuantPaperTrader:
 
                 underpriced_cands = [
                     c for c in candidates
-                    if ((not c["is_front_expiry"]) if has_next_expiry else (c["ttm"] >= 0.0045))
+                    if (((not c["is_front_expiry"]) and c["ttm"] >= 0.0045) if has_next_expiry else (c["ttm"] >= 0.0045 and near_buy_window_open))
                     and 40.0 <= c["ask"] <= 125.0
                     and 0.20 <= abs(c.get("delta", 0.5)) <= 0.55
                     and c["dev_pct"] <= -4.5
@@ -1855,6 +1864,7 @@ class LiveQuantPaperTrader:
                     )
                     self.positions.append(position)
                     self._persist_trade(position)
+                    log_trade_event("TRADE_OPEN", dict(position))
                     used_contracts.add((c_buy["strike"], c_buy["type"], c_buy["expiry"]))
                     existing_counts[(c_buy["strike"], c_buy["type"], c_buy["expiry"])] = existing_counts.get((c_buy["strike"], c_buy["type"], c_buy["expiry"]), 0) + 1
                     current_longs += 1
@@ -1870,6 +1880,22 @@ class LiveQuantPaperTrader:
                         f"(Cost ₹{req_margin:,.0f} • Target ₹{position['target_price']:.2f} • Fair ₹{position['entry_fair']:.2f} • Dev {c_buy['dev_pct']:+.1f}% • M-Score {c_buy['m_score']:+.2f})"
                     )
                     break
+
+            if (now_epoch - getattr(self, "_last_scan_debug_ts", 0.0)) >= 60.0:
+                self._last_scan_debug_ts = now_epoch
+                log_trade_event(
+                    "SCAN_SUMMARY",
+                    {
+                        "spot": round(spot, 2),
+                        "vwap": round(vwap, 2),
+                        "regime": regime,
+                        "macro_bias": macro_bias,
+                        "egarch_vol": round(egarch_v, 4),
+                        "mispriced_candidates": len(candidates),
+                        "open_positions": len(self.positions),
+                        "feed_source": getattr(self, "feed_source", "auto"),
+                    },
+                )
 
     def update_open_positions(self, chains_data: list[dict] | dict, snapshot: dict | None = None):
         """Update live LTPs, calculate unrealized P&L, check convergence, and enforce TP/SL across multi-expiry contracts."""
@@ -2224,6 +2250,7 @@ class LiveQuantPaperTrader:
                 p["realized_pnl"] = realized_net
                 self.closed_trades.append(p)
                 self._persist_trade(p)
+                log_trade_event("TRADE_CLOSE", dict(p))
                 self.log(f"🔔 [EXIT TRIGGERED] {p['trade_id']} | {p['instrument']} closed @ ₹{exit_fill_price:.2f} | Net P&L: {'+' if realized_net >= 0 else ''}₹{realized_net:,.2f} ({realized_ret_pct:+.1f}%) | Reason: {exit_reason}")
             else:
                 # Only write open position to SQLite when price changed or every 2.5s (avoids 4x/sec disk thrashing)
@@ -2309,7 +2336,7 @@ class LiveQuantPaperTrader:
         out.append(f"  ACCURACY (WINS):  {win_rate:5.1f}% ({winning_trades}/{all_trades_count})  │  CONVERGENCE: {convergence_pct:5.1f}% ({converged_positions}/{total_positions_evaluated})  │  POSITIONS: {len(pos_snap)}/{self.max_positions}")
         out.append("=" * 118)
 
-        out.append("\n[LIVE NSE OPTION CHAIN - PNSEA]")
+        out.append("\n[LIVE NSE OPTION CHAIN - MOFSL]")
         out.append(f"  Source: {chain_snap.get('expiry_source', 'unavailable')} | Timestamp: {chain_snap.get('timestamp', '--')} | Expiry: {chain_snap.get('expiry_date', '--')}")
         out.append(f"  {'STRIKE':>8} {'CALL LTP':>9} {'CALL BID':>9} {'CALL ASK':>9} {'CALL IV':>8} │ {'PUT LTP':>9} {'PUT BID':>9} {'PUT ASK':>9} {'PUT IV':>8}")
         out.append("-" * 118)
@@ -2510,7 +2537,7 @@ All parameters directly governing option fair value and Greeks are continuously 
 | **Daily EGARCH(1,1) Vol** | $\\sigma_{{\\text{{daily}}}}$ | **{d_vol*100:.2f}%** | 1-year daily asymmetric leverage GARCH model | Robust macro baseline correcting for volatility skew |
 | **Fused Model Volatility** | $\\sigma_{{\\text{{fused}}}}$ | **{eg_vol*100:.2f}%** | Forecast/realized blend: $65\\% \\sigma_{{5\\text{{m}}}} + 35\\% \\sigma_{{\\text{{daily}}}}$, with bounded tick-vol overlay | Independent pricing volatility for identifying statistical mispricings |
 | **Market Volatility Regime** | - | **`{reg_str}`** | Hidden Markov Model volatility state classification | Determines statistical conviction threshold |
-| **Trend & Momentum Regime** | - | **`{tr_reg}`** | Macro Bias: **`{m_bias}`** \\| 15m ({d15:+.1f} pts), 5m ({d5:+.1f} pts) vs VWAP (₹{s_vwap:.1f}) & Open (₹{s_open:.1f}) | Direct Gatekeeper: Trend-aligned CALL/PUT routing (BUY paused Tue & >13:15 IST) |
+| **Trend & Momentum Regime** | - | **`{tr_reg}`** | Macro Bias: **`{m_bias}`** \\| 15m ({d15:+.1f} pts), 5m ({d5:+.1f} pts) vs VWAP (₹{s_vwap:.1f}) & Open (₹{s_open:.1f}) | Direct Gatekeeper: Trend-aligned CALL/PUT routing (Next-Expiry BUY active all week; Near-Expiry BUY paused Tue & >13:15 IST) |
 
 ---
 
@@ -2535,7 +2562,7 @@ All parameters directly governing option fair value and Greeks are continuously 
 
 ---
 
-### 📈 Live NSE Option Chain (pnsea)
+### 📈 Live NSE Option Chain (MOFSL)
 **Source:** `{chain_snap.get('expiry_source', 'unavailable')}` | **Timestamp:** `{chain_snap.get('timestamp', '--')}` | **Expiry:** `{chain_snap.get('expiry_date', '--')}`
 
 | Strike | Call LTP | Call Bid | Call Ask | Call IV | Put LTP | Put Bid | Put Ask | Put IV |
@@ -2701,6 +2728,20 @@ All parameters directly governing option fair value and Greeks are continuously 
         # Main Thread: Live Terminal & Markdown Dashboard Publisher (Smooth cadence, no buffer freeze)
         # -----------------------------------------------------------------------------------------
 
+        # Start live Motilal binary WebSocket stream BEFORE priming initial chain
+        if getattr(self, "feed_source", "mofsl") in ("mofsl", "auto"):
+            try:
+                from backend.services.mofsl_data_service import get_mofsl_adapter
+                chain_depth = max(5, int(os.getenv("LIVE_CHAIN_DEPTH", "8")))
+                get_mofsl_adapter().start_rest_stream(
+                    symbol=self.symbol,
+                    num_expiries=2 if self.multi_expiry else 1,
+                    depth=chain_depth,
+                )
+                time.sleep(1.0)
+            except Exception as stream_err:
+                self.log(f"⚠️ MOFSL background streamer notice: {stream_err}")
+
         # Prime initial state synchronously before launching workers
         self.log("📡 Initializing live market data feed across maturities...")
         init_data = self.fetch_market_state()
@@ -2712,17 +2753,29 @@ All parameters directly governing option fair value and Greeks are continuously 
             self.print_terminal_dashboard()
 
         def _market_feed_worker():
-            """Continuously streams fresh market state; commits atomic snapshots and signals workers via Condition."""
+            """Event-driven market feeder: wakes on every live WS tick with zero polling gap."""
+            mofsl_adapter = None
+            if getattr(self, "feed_source", "mofsl") in ("mofsl", "auto"):
+                try:
+                    from backend.services.mofsl_data_service import get_mofsl_adapter
+                    mofsl_adapter = get_mofsl_adapter()
+                except Exception:
+                    mofsl_adapter = None
+
             while self.running:
                 try:
                     t0 = time.perf_counter()
                     chain_data = self.fetch_market_state()
                     t1 = time.perf_counter()
                     self.feed_latency_ms = round((t1 - t0) * 1000.0, 1)
-                    time.sleep(0.5 if chain_data else 1.5)
+                    if mofsl_adapter is not None and getattr(mofsl_adapter, "_ws_connected", False):
+                        mofsl_adapter.wait_for_tick(timeout=0.5)
+                        time.sleep(0.05)  # coalesce bursts (~20 Hz cap)
+                    else:
+                        time.sleep(0.25 if chain_data else 1.0)
                 except Exception as feed_err:
                     self.log(f"Market feed worker notice: {feed_err}")
-                    time.sleep(1.5)
+                    time.sleep(0.5)
 
         def _risk_execution_worker():
             """Condition-gated risk monitor: wakes in <1ms on fresh feed_seq with zero 20x/s busy-spinning."""
@@ -2790,8 +2843,9 @@ All parameters directly governing option fair value and Greeks are continuously 
         scan_t.start()
         self.log("🚀 Multi-Thread Pipeline active: [MarketFeedWorker, RiskExecutionWorker, MispricingScanWorker, DisplayWorker]")
 
-        # Main Thread: Lock-Free Dashboard Publisher & Telemetry
-        display_interval = max(1.0, float(self.update_interval))
+        # Main Thread: Event-Driven Live Terminal & Markdown Dashboard Publisher
+        display_interval = max(0.2, float(self.update_interval))
+        last_drawn_seq = self.feed_seq
         while self.running:
             try:
                 if session_deadline is not None and time.monotonic() >= session_deadline:
@@ -2801,8 +2855,13 @@ All parameters directly governing option fair value and Greeks are continuously 
                         self._data_cond.notify_all()
                     break
 
-                with self.feed_lock:
+                with self._data_cond:
+                    self._data_cond.wait_for(
+                        lambda: (not self.running) or (self.feed_seq != last_drawn_seq),
+                        timeout=display_interval,
+                    )
                     has_data = bool(self.latest_chains)
+                    last_drawn_seq = self.feed_seq
 
                 if has_data:
                     # print_terminal_dashboard copies state in <0.2ms under lock and does all I/O lock-free!
@@ -2815,6 +2874,11 @@ All parameters directly governing option fair value and Greeks are continuously 
             time.sleep(display_interval)
 
         self.running = False
+        try:
+            from backend.services.mofsl_data_service import get_mofsl_adapter
+            get_mofsl_adapter().stop_rest_stream()
+        except Exception:
+            pass
         self._new_data_event.set()
         with self._data_cond:
             self._data_cond.notify_all()
@@ -2835,7 +2899,7 @@ def main():
         parser = argparse.ArgumentParser(description="Live NIFTY Options Quant Paper Trader & Accuracy Engine.")
         parser.add_argument("--symbol", default="NIFTY", help="Underlying index (default: NIFTY)")
         parser.add_argument("--lot-size", type=int, default=int(os.getenv("NIFTY_LOT_SIZE", "65")), help="Lot size for underlying contracts (default: 65 for NIFTY)")
-        parser.add_argument("--interval", type=int, default=4, help="Loop refresh interval in seconds (default: 4s for flicker-free live updates)")
+        parser.add_argument("--interval", type=float, default=1.0, help="Loop refresh interval in seconds (default: 1.0s)")
         parser.add_argument("--tp", type=float, default=28.0, help="Take-profit percent (default: 28.0%%)")
         parser.add_argument("--sl", type=float, default=9.5, help="Stop-loss percent (default: 9.5%%)")
         parser.add_argument("--capital", type=float, default=2500000.0, help="Total account trading capital in INR (default: ₹25,00,000)")
@@ -2852,6 +2916,7 @@ def main():
         parser.add_argument("--target-margin-roi", type=float, default=float(os.getenv("TARGET_MARGIN_ROI", "0.50")), help="Daily profit target percent on total trading margin (default: 0.50%% = ₹10,000 on ₹20L margin)")
         parser.add_argument("--lots-per-trade", type=int, default=int(os.getenv("LOTS_PER_TRADE", "3")), help="Lots executed per trade position (default: 3 lots = 195 qty for ₹25L capital)")
         parser.add_argument("--max-daily-loss", type=float, default=float(os.getenv("MAX_DAILY_LOSS", "15000.0")), help="Maximum daily loss limit before circuit breaker halts new entries (default: ₹15,000)")
+        parser.add_argument("--feed-source", default=os.getenv("DATA_FEED_SOURCE", "mofsl"), choices=["mofsl", "auto"], help="Market data feed source: mofsl (Motilal Oswal OpenAPI v7/v3, default) or auto")
         args = parser.parse_args()
 
         engine = LiveQuantPaperTrader(
@@ -2870,7 +2935,8 @@ def main():
             no_eod_squareoff=args.no_eod_squareoff,
             max_closed_trades=args.max_closed_trades,
             target_margin_roi=args.target_margin_roi,
-            max_daily_loss=args.max_daily_loss
+            max_daily_loss=args.max_daily_loss,
+            feed_source=args.feed_source,
         )
         engine.run(once=args.once, max_runtime_hours=args.duration_hours)
     finally:

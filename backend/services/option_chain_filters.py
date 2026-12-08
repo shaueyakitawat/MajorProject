@@ -39,7 +39,9 @@ def is_leg_liquid(leg: dict) -> bool:
 
     if ltp is None or ltp <= 0:
         return False
-    if oi is None or oi < MIN_OPEN_INTEREST:
+    # MOFSL /rest/report/v3/getltpdata does not return Open Interest (oi=None);
+    # enforce MIN_OPEN_INTEREST only when the feed provides OI.
+    if oi is not None and oi < MIN_OPEN_INTEREST:
         return False
     if volume is None or volume < MIN_VOLUME:
         return False

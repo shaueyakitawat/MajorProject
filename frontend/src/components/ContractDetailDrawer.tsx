@@ -224,7 +224,7 @@ export const ContractDetailDrawer: React.FC = () => {
           <div className="liquidity-tab-content">
             <table className="terminal-table dense-table">
               <tbody>
-                <tr><td>Open Interest (OI)</td><td className="tabular font-bold text-right">{(opt.oi || 85400).toLocaleString('en-IN')} contracts</td></tr>
+                <tr><td>Open Interest (OI)</td><td className="tabular font-bold text-right">{opt.oi != null && opt.oi > 0 ? `${opt.oi.toLocaleString('en-IN')} contracts` : 'N/A (MOFSL)'}</td></tr>
                 <tr><td>Traded Volume</td><td className="tabular text-right">{(opt.volume || 142000).toLocaleString('en-IN')}</td></tr>
                 <tr><td>Bid / Ask Quote</td><td className="tabular text-right">₹{(ltp - 0.25).toFixed(2)} / ₹{(ltp + 0.25).toFixed(2)}</td></tr>
                 <tr><td>Bid-Ask Spread</td><td className="tabular text-amber text-right font-bold">₹0.50 (0.34%)</td></tr>

@@ -68,7 +68,7 @@ export const OptionsChainWorkspace: React.FC = () => {
         expiry: store.selectedExpiry,
         symbol: store.selectedInstrument,
         ...leg,
-        source: 'NSE LIVE (pnsea)',
+        source: 'NSE LIVE (MOFSL)',
         timestamp: new Date().toISOString()
       });
     }
@@ -138,7 +138,7 @@ export const OptionsChainWorkspace: React.FC = () => {
       <div className="chain-header-bar">
         <div className="chain-title-block">
           <span className="chain-main-title">NIFTY OPTION CHAIN</span>
-          <span className="badge-source">FEED: NSE / PNSEA LIVE (T-0)</span>
+          <span className="badge-source">FEED: NSE / MOFSL LIVE (T-0)</span>
           {loading && <span className="loading-spinner">SYNCING...</span>}
         </div>
 

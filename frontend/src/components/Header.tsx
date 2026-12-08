@@ -138,7 +138,7 @@ export const Header: React.FC = () => {
         {/* Feed Provenance Badge */}
         <div
           className="status-badge-item"
-          title={m.isSimulated ? 'Simulation Replay Mode Active' : 'Live Real Exchange Feed (pnsea)'}
+          title={m.isSimulated ? 'Simulation Replay Mode Active' : 'Live Real Exchange Feed (MOFSL)'}
         >
           <span className={`status-led ${m.isSimulated ? 'led-amber' : 'led-green'}`}></span>
           <span className="status-badge-label font-bold">

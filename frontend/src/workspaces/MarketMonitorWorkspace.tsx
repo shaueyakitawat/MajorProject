@@ -74,12 +74,12 @@ export const MarketMonitorWorkspace: React.FC = () => {
             )}
             <div>
               <div style={{ fontSize: '12px', fontWeight: 700, color: '#f8fafc' }}>
-                CURRENT FEED MODE: {isSim ? 'SIMULATION / REPLAY MODE (MARKET CLOSED)' : 'AUTHENTIC EXCHANGE FEED (NSE pnsea LIVE)'}
+                CURRENT FEED MODE: {isSim ? 'SIMULATION / REPLAY MODE (MARKET CLOSED)' : 'AUTHENTIC EXCHANGE FEED (MOFSL LIVE)'}
               </div>
               <div style={{ fontSize: '10px', color: '#94a3b8' }}>
                 {isSim
                   ? 'NSE trading hours (09:15 - 15:30 IST) are closed. Demonstrating continuous micro-movement and volatility pipeline with explicit simulated replay tag.'
-                  : 'Receives tick-by-tick real market quotes directly from National Stock Exchange of India via pnsea provider.'}
+                  : 'Receives tick-by-tick real market quotes directly from National Stock Exchange of India via Motilal Oswal OpenAPI provider.'}
               </div>
             </div>
           </div>

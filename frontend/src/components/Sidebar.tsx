@@ -97,7 +97,7 @@ export const Sidebar: React.FC = () => {
           <div className="active-profile-info">
             <span className="profile-label">ENGINE:</span>
             <span className="profile-val text-amber font-mono font-bold">
-              {store.marketData.feedMode === 'NSE_LIVE' ? 'NSE LIVE (pnsea)' : 'SIMULATION'}
+              {store.marketData.feedMode === 'NSE_LIVE' ? 'NSE LIVE (MOFSL)' : 'SIMULATION'}
             </span>
           </div>
           <div className="shortcut-legend">
