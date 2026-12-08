@@ -512,6 +512,8 @@ class LiveQuantPaperTrader:
         self.max_chain_age_seconds = max(3.0, float(os.getenv("MAX_CHAIN_AGE_SECONDS", "8.0")))
         self.max_entry_dev_pct = max(20.0, float(os.getenv("MAX_ENTRY_DEV_PCT", "50.0")))
         self.min_surface_peers = max(3, int(os.getenv("MIN_SURFACE_PEERS", "3")))
+        self.max_strike_distance = max(700.0, float(os.getenv("LIVE_SCAN_MAX_STRIKE_DIST", "1500.0")))
+        self.num_expiries = max(2, int(os.getenv("LIVE_NUM_EXPIRIES", "3")))
         self.delta_neutral_mode = os.getenv("DELTA_NEUTRAL_MODE", "0") == "1"
         self.take_profit_pct = take_profit_pct
         self.stop_loss_pct = stop_loss_pct
@@ -1244,9 +1246,10 @@ class LiveQuantPaperTrader:
         """Fetch live spot and option chains across multiple maturities (Front-Week & Next-Week) and calculate all parameters in real time."""
         try:
             feed_src = getattr(self, "feed_source", None)
-            chain_depth = max(5, int(os.getenv("LIVE_CHAIN_DEPTH", "8")))
+            chain_depth = max(5, int(os.getenv("LIVE_CHAIN_DEPTH", "28")))
+            n_exp = getattr(self, "num_expiries", max(2, int(os.getenv("LIVE_NUM_EXPIRIES", "3"))))
             if self.multi_expiry:
-                chains = get_multi_expiry_chains(self.symbol, num_expiries=2, depth=chain_depth, force_refresh=True, feed_source=feed_src)
+                chains = get_multi_expiry_chains(self.symbol, num_expiries=n_exp, depth=chain_depth, force_refresh=True, feed_source=feed_src)
             else:
                 ch = get_full_chain(self.symbol, depth=chain_depth, force_refresh=True, feed_source=feed_src)
                 chains = [ch] if ch else []
@@ -1469,14 +1472,15 @@ class LiveQuantPaperTrader:
             ch_ttm = calculate_ttm_years(exp_date)
             ch_r = float(ch.get("implied_r")) if ch.get("implied_r") is not None else r
 
+            max_dist = getattr(self, "max_strike_distance", 1500.0)
             for item in ch_list:
                 strike = item.get("strike", 0.0)
-                if abs(strike - spot) > 700:
+                if abs(strike - spot) > max_dist:
                     continue
 
                 for opt_type in ["call", "put"]:
                     opt = item.get(opt_type)
-                    if not opt or opt.get("ltp", 0) < 38.0 or opt.get("ltp", 0) > 280.0:
+                    if not opt or opt.get("ltp", 0) < 32.0 or opt.get("ltp", 0) > 280.0:
                         continue
 
                     ltp = opt["ltp"]
@@ -1788,14 +1792,19 @@ class LiveQuantPaperTrader:
                 and self.free_margin >= 3000.0
             ):
                 def _buy_qty_for(ask_p: float) -> int:
-                    lots = max(1, self.lots_per_trade - 1) if ask_p > 80.0 else self.lots_per_trade
+                    if ask_p > 140.0:
+                        lots = max(1, self.lots_per_trade - 2)
+                    elif ask_p > 80.0:
+                        lots = max(1, self.lots_per_trade - 1)
+                    else:
+                        lots = self.lots_per_trade
                     return self.lot_size * lots
 
                 underpriced_cands = [
                     c for c in candidates
                     if (((not c["is_front_expiry"]) and c["ttm"] >= 0.0045) if has_next_expiry else (c["ttm"] >= 0.0045 and near_buy_window_open))
-                    and 40.0 <= c["ask"] <= 125.0
-                    and 0.20 <= abs(c.get("delta", 0.5)) <= 0.55
+                    and 35.0 <= c["ask"] <= 175.0
+                    and 0.15 <= abs(c.get("delta", 0.5)) <= 0.55
                     and c["dev_pct"] <= -4.5
                     and (c["m_score"] <= -self.min_mscore or (c["dev_pct"] <= -6.5 and c["m_score"] <= -0.95))
                     and (c["strike"], c["type"], c["expiry"]) not in used_contracts
@@ -2340,7 +2349,12 @@ class LiveQuantPaperTrader:
         out.append(f"  Source: {chain_snap.get('expiry_source', 'unavailable')} | Timestamp: {chain_snap.get('timestamp', '--')} | Expiry: {chain_snap.get('expiry_date', '--')}")
         out.append(f"  {'STRIKE':>8} {'CALL LTP':>9} {'CALL BID':>9} {'CALL ASK':>9} {'CALL IV':>8} │ {'PUT LTP':>9} {'PUT BID':>9} {'PUT ASK':>9} {'PUT IV':>8}")
         out.append("-" * 118)
-        for item in chain_snap.get("chain", []):
+        raw_print_chain = chain_snap.get("chain", [])
+        display_print_chain = (
+            [it for it in raw_print_chain if abs(float(it.get("strike", 0)) - cur_spot) <= 500.0]
+            if len(raw_print_chain) > 25 else raw_print_chain
+        )
+        for item in display_print_chain:
             call = item.get("call") or {}
             put = item.get("put") or {}
             out.append(
@@ -2468,8 +2482,13 @@ class LiveQuantPaperTrader:
                 )
             active_rows = "\n".join(active_rows_list) if active_rows_list else "| - | - | - | - | - | - | - | No active positions. Scanning option chain for statistical mispricings... | - | - | - | - | - | - | - | - | - | - |"
 
+            raw_md_chain = chain_snap.get("chain", [])
+            display_md_chain = (
+                [it for it in raw_md_chain if abs(float(it.get("strike", 0)) - cur_spot) <= 500.0]
+                if len(raw_md_chain) > 25 else raw_md_chain
+            )
             chain_rows_list = []
-            for item in chain_snap.get("chain", []):
+            for item in display_md_chain:
                 call = item.get("call") or {}
                 put = item.get("put") or {}
                 chain_rows_list.append(
@@ -2732,10 +2751,11 @@ All parameters directly governing option fair value and Greeks are continuously 
         if getattr(self, "feed_source", "mofsl") in ("mofsl", "auto"):
             try:
                 from backend.services.mofsl_data_service import get_mofsl_adapter
-                chain_depth = max(5, int(os.getenv("LIVE_CHAIN_DEPTH", "8")))
+                chain_depth = max(5, int(os.getenv("LIVE_CHAIN_DEPTH", "28")))
+                n_exp = getattr(self, "num_expiries", max(2, int(os.getenv("LIVE_NUM_EXPIRIES", "3"))))
                 get_mofsl_adapter().start_rest_stream(
                     symbol=self.symbol,
-                    num_expiries=2 if self.multi_expiry else 1,
+                    num_expiries=n_exp if self.multi_expiry else 1,
                     depth=chain_depth,
                 )
                 time.sleep(1.0)

@@ -1181,7 +1181,7 @@ class MofslDataAdapter:
                     if all_k2:
                         atm_k2 = min(all_k2, key=lambda k: abs(k - spot))
                         pos2 = all_k2.index(atm_k2)
-                        w2 = all_k2[max(0, pos2 - min(depth, 5)) : min(len(all_k2), pos2 + min(depth, 5) + 1)]
+                        w2 = all_k2[max(0, pos2 - (depth)) : min(len(all_k2), pos2 + (depth) + 1)]
                         for k in w2:
                             pair = exp2_map[k]
                             for ot in ("call", "put"):
@@ -1313,8 +1313,10 @@ class MofslDataAdapter:
                     missing_tasks.append((k, ot, tok))
 
         if missing_tasks:
+            missing_tasks.sort(key=lambda item: abs(item[0] - spot))
+            rest_tasks = missing_tasks[:8] if self._ws_connected else missing_tasks
             with ThreadPoolExecutor(max_workers=self._rest_workers) as pool:
-                futures = [(k, ot, pool.submit(self._fetch_token_quote, tok)) for k, ot, tok in missing_tasks]
+                futures = [(k, ot, pool.submit(self._fetch_token_quote, tok)) for k, ot, tok in rest_tasks]
                 for k, ot, fut in futures:
                     try:
                         q_res = fut.result(timeout=self._rest_timeout_sec * self._rest_retries + 2.0)

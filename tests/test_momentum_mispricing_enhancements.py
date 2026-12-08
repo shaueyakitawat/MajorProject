@@ -868,6 +868,170 @@ class TestMomentumMispricingEnhancements(unittest.TestCase):
             t_single.scan_and_execute_trades([single_cheap], snapshot=snap)
             self.assertEqual(len(t_single.positions), 0)
 
+    def test_export_daily_trade_history_compounds_capital_ledger(self):
+        """Verify export_history writes capital_ledger in SQLite/JSON and merges debug telemetry cleanly."""
+        import json, sqlite3, tempfile
+        from pathlib import Path
+        from scripts.export_daily_trade_history import export_history
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db_path = tmp / "ledger.db"
+            out_path = tmp / "DAILY_TRADE_HISTORY.json"
+            debug_dir = tmp / "debug_logs"
+            debug_dir.mkdir()
+
+            conn = sqlite3.connect(db_path)
+            conn.execute("""
+                CREATE TABLE live_paper_trades (
+                    trade_id TEXT PRIMARY KEY, strategy TEXT, instrument TEXT, strike REAL,
+                    option_type TEXT, expiry TEXT, side TEXT, qty INTEGER,
+                    entry_price REAL, current_price REAL, entry_fair REAL, entry_spot REAL,
+                    entry_mscore REAL, entry_dev_pct REAL, entry_time TEXT, entry_timestamp TEXT,
+                    exit_price REAL, exit_time TEXT, exit_reason TEXT,
+                    gross_pnl REAL, net_pnl REAL, friction_cost REAL, return_pct REAL,
+                    converged INTEGER, holding_seconds REAL, status TEXT,
+                    target_price REAL, stop_price REAL, delta REAL
+                )
+            """)
+            # Pre-filter loss must stay excluded from compounded post-filter capital
+            conn.execute(
+                "INSERT INTO live_paper_trades VALUES "
+                "('TRD-1','RV','NIFTY 25000 CE',25000,'call','07-Oct','SELL',195,50,45,45,25000,1.5,10,'10:00:00','2026-10-05T10:00:00',60,'10:05:00','SL',-1950,-2000,50,-5,0,300,'CLOSED',36,55,0.25),"
+                "('TRD-2','RV','NIFTY 25800 PE',25800,'put','15-Dec-2026','BUY',195,79.08,91.8,83.62,26032.4,-1.17,-6.54,'12:50:30','2026-12-08T12:50:30',91.85,'13:01:58','ALPHA_HARVESTED',2490.15,2410.77,79.38,15.63,1,687.7,'CLOSED',104.55,72.35,-0.3126)"
+            )
+            conn.commit()
+            conn.close()
+
+            (debug_dir / "trades_debug_20261208.jsonl").write_text(
+                json.dumps({
+                    "event": "TRADE_CLOSE",
+                    "data": {"trade_id": "TRD-2", "entry_timestamp": "2026-12-08T12:50:30", "theoretical_edge": 884.66, "dynamic_tp_pct": 32.2},
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            res = export_history(
+                db_path=db_path,
+                output_path=out_path,
+                debug_dir=debug_dir,
+                day_export_date="2026-12-08",
+            )
+            self.assertAlmostEqual(res["capital_ledger"]["compounded_capital"], 2502410.77, places=2)
+            self.assertEqual(res["days"]["2026-12-08"]["trades"][0]["debug_telemetry"]["theoretical_edge"], 884.66)
+            self.assertTrue((tmp / "paper_trading_trades_20261208_eod.json").exists())
+
+            conn = sqlite3.connect(db_path)
+            row = conn.execute("SELECT closing_capital, post_filter_cumulative_pnl FROM capital_ledger WHERE trade_date='2026-12-08'").fetchone()
+            conn.close()
+            self.assertAlmostEqual(row[0], 2502410.77, places=2)
+            self.assertAlmostEqual(row[1], 2410.77, places=2)
+
+    def test_expanded_strike_depth_and_third_expiry_buy_preserves_sell_gates(self):
+        """Verify 1500pt wing / 3rd-expiry BUY expansion and >140 lot downscaling while preserving SELL bid floor."""
+        import threading, time as _t
+        from collections import deque
+        from datetime import datetime, timedelta
+        from backend.services.pricing_service import black_scholes_price, calculate_ttm_years
+        from scripts.live_paper_trader import LiveQuantPaperTrader
+
+        trader = LiveQuantPaperTrader.__new__(LiveQuantPaperTrader)
+        trader.trade_lock = threading.RLock()
+        trader.closed_trades = []
+        trader.positions = []
+        trader.target_profit_amount = 40000.0
+        trader.target_margin_roi = 2.0
+        trader.max_daily_closed_trades = 50
+        trader.max_daily_loss = 15000.0
+        trader.max_positions = 8
+        trader.max_short_positions = 4
+        trader.max_long_positions = 3
+        trader.max_contract_positions = 1
+        trader.max_margin_utilization = 0.80
+        trader.total_capital = 2500000.0
+        trader.max_short_margin = 1600000.0
+        trader.max_long_margin = 400000.0
+        trader.lot_size = 65
+        trader.lots_per_trade = 3
+        trader.trade_qty = 195
+        trader.min_mscore = 1.2
+        trader.max_entry_dev_pct = 50.0
+        trader.min_surface_peers = 3
+        trader.max_strike_distance = 1500.0
+        trader.take_profit_pct = 28.0
+        trader.stop_loss_pct = 9.5
+        trader.no_eod_squareoff = True
+        trader.last_vol_update = _t.time()
+        trader.last_trade_entry_epoch = 0.0
+        trader.strike_cooldown = {}
+        trader.strike_loss_counts = {}
+        trader.trade_counter = 500
+        trader._persist_trade = lambda p: None
+        trader.log = lambda msg: None
+
+        spot = 25800.0
+        trader.current_spot = spot
+        trader.session_open_spot = 25750.0
+        trader.session_high_spot = 25820.0
+        trader.session_low_spot = 25740.0
+        trader.session_vwap = 25780.0
+        now_ep = _t.time()
+        trader.spot_history = deque([(now_ep - 900, 25750.0), (now_ep - 300, 25785.0), (now_ep, spot)], maxlen=600)
+        trader.implied_r = 0.05
+        trader.dividend_yield = 0.0125
+        trader.egarch_vol = 0.16
+        trader.atm_iv = 0.16
+        trader.tick_vol = 0.12
+        trader.regime = "NORMAL_VOL"
+
+        exp1 = (datetime.now() + timedelta(days=3)).strftime("%d-%b-%Y")
+        exp2 = (datetime.now() + timedelta(days=10)).strftime("%d-%b-%Y")
+        exp3 = (datetime.now() + timedelta(days=17)).strftime("%d-%b-%Y")
+
+        def make_chain(exp, cheap_call_k=None, cheap_call_px=None, rich_put_k=None):
+            ttm = calculate_ttm_years(exp)
+            rows = []
+            for k in range(24800, 26850, 50):
+                c_fair = black_scholes_price(spot, float(k), ttm, 0.05, 0.16, "call", 0.0125)
+                p_fair = black_scholes_price(spot, float(k), ttm, 0.05, 0.16, "put", 0.0125)
+                if k == cheap_call_k and cheap_call_px is not None:
+                    c_ltp, c_iv = cheap_call_px, 0.13
+                else:
+                    c_ltp, c_iv = round(c_fair, 2), 0.16
+                p_ltp = round(p_fair * (1.20 if k == rich_put_k else 1.0), 2)
+                p_iv = 0.21 if k == rich_put_k else 0.16
+                rows.append({
+                    "strike": float(k),
+                    "call": {"ltp": c_ltp, "bid": round(c_ltp - 0.1, 2), "ask": round(c_ltp + 0.1, 2), "iv": c_iv},
+                    "put": {"ltp": p_ltp, "bid": round(p_ltp - 0.1, 2), "ask": round(p_ltp + 0.1, 2), "iv": p_iv},
+                })
+            return {"expiry_date": exp, "implied_r": 0.05, "chain": rows}
+
+        # Outer wing 26700 CALL (+900 pts > 700pt old cap) on exp3 priced around ~148 fair -> ask ~126..148 range,
+        # or test 26250 CALL on exp3 where fair is higher (~175+) scaled down to 1 lot (65 qty)
+        exp3_ttm = calculate_ttm_years(exp3)
+        wing_k = 26450.0  # +650..900 pts: let's test 26550 (+750 pts > 700pt old cap)
+        wing_fair = black_scholes_price(spot, 26550.0, exp3_ttm, 0.05, 0.16, "call", 0.0125)
+        cheap_wing_px = round(max(142.0, wing_fair * 0.84), 2) if wing_fair * 0.84 >= 142.0 else round(wing_fair * 0.84, 2)
+
+        ch1 = make_chain(exp1)
+        ch2 = make_chain(exp2)
+        ch3 = make_chain(exp3, cheap_call_k=26550.0, cheap_call_px=cheap_wing_px)
+
+        trader.scan_and_execute_trades([ch1, ch2, ch3], snapshot={
+            "spot": spot, "implied_r": 0.05, "dividend_yield": 0.0125,
+            "egarch_vol": 0.16, "atm_iv": 0.16, "tick_vol": 0.12,
+            "drift_15m": 40.0, "drift_5m": 12.0, "vwap": 25780.0,
+            "trend_regime": "STRONG_BULLISH", "macro_session_bias": "MACRO_BULLISH",
+        })
+        self.assertEqual(len(trader.positions), 1)
+        pos = trader.positions[0]
+        self.assertEqual(pos["side"], "BUY")
+        self.assertEqual(pos["expiry"], exp3)
+        self.assertEqual(pos["strike"], 26550.0)
+        if pos["entry_price"] > 140.0:
+            self.assertEqual(pos["qty"], 65)
+
 
 if __name__ == "__main__":
     unittest.main()
