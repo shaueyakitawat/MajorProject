@@ -1032,6 +1032,523 @@ class TestMomentumMispricingEnhancements(unittest.TestCase):
         if pos["entry_price"] > 140.0:
             self.assertEqual(pos["qty"], 65)
 
+    def test_no_same_side_sell_stacking_and_stretched_buy_guard(self):
+        """Verify max 1 active SELL per side and deep-OTM weak-M BUY rejection when spot is stretched >= 65 pts."""
+        import threading, time as _t
+        from collections import deque
+        from datetime import datetime, timedelta
+        from backend.services.pricing_service import black_scholes_price, calculate_ttm_years
+        from scripts.live_paper_trader import LiveQuantPaperTrader
+
+        def _base_trader(open_spot: float, spot: float):
+            tr = LiveQuantPaperTrader.__new__(LiveQuantPaperTrader)
+            tr.trade_lock = threading.RLock()
+            tr.closed_trades = []
+            tr.positions = []
+            tr.target_profit_amount = 40000.0
+            tr.target_margin_roi = 2.0
+            tr.max_daily_closed_trades = 50
+            tr.max_daily_loss = 15000.0
+            tr.max_positions = 8
+            tr.max_short_positions = 4
+            tr.max_long_positions = 3
+            tr.max_contract_positions = 1
+            tr.max_margin_utilization = 0.80
+            tr.total_capital = 2500000.0
+            tr.max_short_margin = 1600000.0
+            tr.max_long_margin = 400000.0
+            tr.lot_size = 65
+            tr.lots_per_trade = 3
+            tr.trade_qty = 195
+            tr.min_mscore = 1.2
+            tr.max_entry_dev_pct = 50.0
+            tr.min_surface_peers = 3
+            tr.max_strike_distance = 1500.0
+            tr.take_profit_pct = 28.0
+            tr.stop_loss_pct = 9.5
+            tr.no_eod_squareoff = True
+            tr.last_vol_update = _t.time()
+            tr.last_trade_entry_epoch = 0.0
+            tr.last_short_call_stop_epoch = 0.0
+            tr.last_short_put_stop_epoch = 0.0
+            tr.strike_cooldown = {}
+            tr.strike_loss_counts = {}
+            tr.trade_counter = 600
+            tr._persist_trade = lambda p: None
+            tr.log = lambda msg: None
+            tr.current_spot = spot
+            tr.session_open_spot = open_spot
+            tr.session_high_spot = max(open_spot, spot)
+            tr.session_low_spot = min(open_spot, spot)
+            tr.session_vwap = spot - 20.0
+            now_ep = _t.time()
+            tr.spot_history = deque([(now_ep - 900, open_spot), (now_ep - 300, spot - 10.0), (now_ep, spot)], maxlen=600)
+            tr.implied_r = 0.065
+            tr.dividend_yield = 0.0125
+            tr.egarch_vol = 0.13
+            tr.atm_iv = 0.14
+            tr.tick_vol = 0.10
+            tr.regime = "NORMAL_VOL"
+            return tr
+
+        spot = 26020.0
+        exp1 = (datetime.now() + timedelta(days=5)).strftime("%d-%b-%Y")
+        exp2 = (datetime.now() + timedelta(days=12)).strftime("%d-%b-%Y")
+        ttm1 = calculate_ttm_years(exp1)
+        ttm2 = calculate_ttm_years(exp2)
+
+        def build_chain(exp, ttm, rich_put_k=None, cheap_call_k=None):
+            rows = []
+            for k in range(25400, 26900, 50):
+                c_fair = black_scholes_price(spot, float(k), ttm, 0.065, 0.14, "call", 0.0125)
+                p_fair = black_scholes_price(spot, float(k), ttm, 0.065, 0.14, "put", 0.0125)
+                c_ltp = round(c_fair * (0.91 if k == cheap_call_k else 1.0), 2)
+                p_ltp = round(p_fair * (1.20 if k == rich_put_k else 1.0), 2)
+                rows.append({
+                    "strike": float(k),
+                    "call": {"ltp": c_ltp, "bid": round(c_ltp - 0.1, 2), "ask": round(c_ltp + 0.1, 2), "iv": 0.12 if k == cheap_call_k else 0.14},
+                    "put": {"ltp": p_ltp, "bid": round(p_ltp - 0.1, 2), "ask": round(p_ltp + 0.1, 2), "iv": 0.18 if k == rich_put_k else 0.14},
+                })
+            return {"expiry_date": exp, "implied_r": 0.065, "chain": rows}
+
+        # 1. With 1 active SELL PUT (25550 PE), adding a 2nd SELL PUT (25650 PE) must be blocked
+        tr_sell = _base_trader(open_spot=25980.0, spot=spot)
+        tr_sell.positions.append({
+            "trade_id": "TRD-600", "strike": 25550.0, "type": "put", "expiry": exp1,
+            "side": "SELL", "qty": 195, "entry_price": 50.0, "allocated_margin": 420000.0,
+            "delta": -0.18, "theta": 10.0,
+        })
+        tr_sell.scan_and_execute_trades([build_chain(exp1, ttm1, rich_put_k=25650.0)], snapshot={
+            "spot": spot, "implied_r": 0.065, "dividend_yield": 0.0125,
+            "egarch_vol": 0.13, "atm_iv": 0.14, "tick_vol": 0.10,
+            "drift_15m": 20.0, "drift_5m": 5.0, "vwap": 26000.0,
+            "trend_regime": "STRONG_BULLISH", "macro_session_bias": "MACRO_BULLISH",
+        })
+        self.assertEqual(len(tr_sell.positions), 1)
+
+        # 2. When spot is stretched +85 pts above open, weak-M / <0.22-delta OTM CALL BUY (26800 CE) must be blocked
+        tr_buy = _base_trader(open_spot=25935.0, spot=spot)
+        tr_buy.scan_and_execute_trades(
+            [build_chain(exp1, ttm1), build_chain(exp2, ttm2, cheap_call_k=26800.0)],
+            snapshot={
+                "spot": spot, "implied_r": 0.065, "dividend_yield": 0.0125,
+                "egarch_vol": 0.14, "atm_iv": 0.14, "tick_vol": 0.10,
+                "drift_15m": 20.0, "drift_5m": 5.0, "vwap": 26000.0,
+                "trend_regime": "STRONG_BULLISH", "macro_session_bias": "MACRO_BULLISH",
+            },
+        )
+        self.assertEqual(len(tr_buy.positions), 0)
+
+    def test_live_calibrated_next_expiry_buy_and_balanced_sell_hurdles(self):
+        """Verify non-front BUY (-3.5% / -0.70M) and balanced SELL hurdles (Bid 40-105, PUT>=5.5%/0.95M, CALL>=6.5%/1.15M)."""
+        import threading, time as _t
+        from collections import deque
+        from datetime import datetime, timedelta
+        from backend.services.pricing_service import black_scholes_price, calculate_ttm_years
+        from scripts.live_paper_trader import LiveQuantPaperTrader
+
+        def _make_tr():
+            tr = LiveQuantPaperTrader.__new__(LiveQuantPaperTrader)
+            tr.trade_lock = threading.RLock()
+            tr.closed_trades = []
+            tr.positions = []
+            tr.target_profit_amount = 40000.0
+            tr.target_margin_roi = 2.0
+            tr.max_daily_closed_trades = 50
+            tr.max_daily_loss = 15000.0
+            tr.max_positions = 8
+            tr.max_short_positions = 4
+            tr.max_long_positions = 3
+            tr.max_contract_positions = 1
+            tr.max_margin_utilization = 0.80
+            tr.total_capital = 2500000.0
+            tr.max_short_margin = 1600000.0
+            tr.max_long_margin = 400000.0
+            tr.lot_size = 65
+            tr.lots_per_trade = 3
+            tr.trade_qty = 195
+            tr.min_mscore = 1.2
+            tr.max_entry_dev_pct = 50.0
+            tr.min_surface_peers = 3
+            tr.max_strike_distance = 1500.0
+            tr.take_profit_pct = 28.0
+            tr.stop_loss_pct = 9.5
+            tr.no_eod_squareoff = True
+            tr.last_vol_update = _t.time()
+            tr.last_trade_entry_epoch = 0.0
+            tr.last_short_call_stop_epoch = 0.0
+            tr.last_short_put_stop_epoch = 0.0
+            tr.strike_cooldown = {}
+            tr.strike_loss_counts = {}
+            tr.trade_counter = 700
+            tr._persist_trade = lambda p: None
+            tr.log = lambda msg: None
+            spot = 25940.0
+            tr.current_spot = spot
+            tr.session_open_spot = 25930.0
+            tr.session_high_spot = 25960.0
+            tr.session_low_spot = 25910.0
+            tr.session_vwap = 25930.0
+            now_ep = _t.time()
+            tr.spot_history = deque([(now_ep - 900, 25920.0), (now_ep - 300, 25935.0), (now_ep, spot)], maxlen=600)
+            tr.implied_r = 0.065
+            tr.dividend_yield = 0.0125
+            tr.egarch_vol = 0.14
+            tr.atm_iv = 0.14
+            tr.tick_vol = 0.12
+            tr.regime = "NORMAL_VOL"
+            return tr
+
+        spot = 25940.0
+        exp1 = (datetime.now() + timedelta(days=6)).strftime("%d-%b-%Y")
+        exp2 = (datetime.now() + timedelta(days=13)).strftime("%d-%b-%Y")
+        ttm1 = calculate_ttm_years(exp1)
+        ttm2 = calculate_ttm_years(exp2)
+
+        # 1. Next expiry 26350 CALL discounted -3.5% (~5-6 pts, M ~ -0.75..-1.0) MUST trigger BUY
+        rows1, rows2 = [], []
+        for k in range(25400, 26700, 50):
+            c1 = round(black_scholes_price(spot, float(k), ttm1, 0.065, 0.14, "call", 0.0125), 2)
+            p1 = round(black_scholes_price(spot, float(k), ttm1, 0.065, 0.14, "put", 0.0125), 2)
+            rows1.append({"strike": float(k), "call": {"ltp": c1, "bid": c1 - 0.1, "ask": c1 + 0.1, "iv": 0.14}, "put": {"ltp": p1, "bid": p1 - 0.1, "ask": p1 + 0.1, "iv": 0.14}})
+
+            c2_f = black_scholes_price(spot, float(k), ttm2, 0.065, 0.14, "call", 0.0125)
+            p2 = round(black_scholes_price(spot, float(k), ttm2, 0.065, 0.14, "put", 0.0125), 2)
+            c2 = round(c2_f * (0.962 if k == 26350 else 1.0), 2)
+            rows2.append({"strike": float(k), "call": {"ltp": c2, "bid": c2 - 0.1, "ask": c2 + 0.1, "iv": 0.132 if k == 26350 else 0.14}, "put": {"ltp": p2, "bid": p2 - 0.1, "ask": p2 + 0.1, "iv": 0.14}})
+
+        tr_b = _make_tr()
+        tr_b.scan_and_execute_trades(
+            [{"expiry_date": exp1, "implied_r": 0.065, "chain": rows1}, {"expiry_date": exp2, "implied_r": 0.065, "chain": rows2}],
+            snapshot={"spot": spot, "implied_r": 0.065, "dividend_yield": 0.0125, "egarch_vol": 0.14, "atm_iv": 0.14, "tick_vol": 0.12, "drift_15m": 20.0, "drift_5m": 5.0, "vwap": 25930.0, "trend_regime": "STRONG_BULLISH", "macro_session_bias": "MACRO_BULLISH"},
+        )
+        self.assertEqual(len(tr_b.positions), 1)
+        self.assertEqual(tr_b.positions[0]["side"], "BUY")
+        self.assertEqual(tr_b.positions[0]["expiry"], exp2)
+        self.assertEqual(tr_b.positions[0]["strike"], 26350.0)
+
+    def test_parity_carry_no_fallback_sell_sl_cap_revenge_cooldown_and_breakeven_defense(self):
+        """Verify short-DTE carry >18% avoids 6.5% snapback, SELL SL<=8.5%, 900s same-side loss cooldown, and >=8% gap-proof ratchet."""
+        import threading, time as _t
+        from collections import deque
+        from datetime import datetime, timedelta
+        from backend.services.option_chain_service import build_enriched_chain_response
+        from backend.services.pricing_service import black_scholes_price, calculate_ttm_years
+        from scripts.live_paper_trader import LiveQuantPaperTrader, calculate_dynamic_volatility_target_and_stop
+
+        # 1. Short-DTE weekly futures carry implying ~19.5% r must NOT fall back to 0.065
+        spot = 25950.0
+        exp1 = (datetime.now() + timedelta(days=6)).strftime("%d-%b-%Y")
+        ttm = calculate_ttm_years(exp1)
+        true_r = 0.195
+        c_atm = black_scholes_price(spot, 25950.0, ttm, true_r, 0.14, "call", 0.0125)
+        p_atm = black_scholes_price(spot, 25950.0, ttm, true_r, 0.14, "put", 0.0125)
+        norm = build_enriched_chain_response(
+            spot=spot,
+            selected_exp=exp1,
+            available_expiries=[exp1],
+            raw_rows=[{"strike": 25950.0, "c_ltp": c_atm, "c_bid": c_atm - 0.1, "c_ask": c_atm + 0.1, "p_ltp": p_atm, "p_bid": p_atm - 0.1, "p_ask": p_atm + 0.1}],
+            expiry_source="test_carry",
+        )
+        self.assertAlmostEqual(norm["implied_r"], true_r, places=2)
+        self.assertAlmostEqual(norm["chain"][0]["call"]["iv"], 0.14, places=2)
+        self.assertAlmostEqual(norm["chain"][0]["put"]["iv"], 0.14, places=2)
+
+        # 2. SELL SL is capped <= 10.0% (catastrophic 12.0%) so 5-6 DTE noise doesn't wick out; BUY capped <= 8.5%
+        _, _, cat_stop, _, dyn_sl, _ = calculate_dynamic_volatility_target_and_stop(
+            entry_price=60.0, fair_price=52.0, side="SELL",
+            fused_vol=0.20, tick_vol=0.18, regime="EXTREME_VOL", base_sl_pct=9.5,
+        )
+        self.assertLessEqual(dyn_sl, 10.1)
+        self.assertAlmostEqual(cat_stop, 67.2, places=2)
+
+        # 3. 900s same-(side, type) loss cooldown blocks rapid SELL PUT re-entry
+        tr = LiveQuantPaperTrader.__new__(LiveQuantPaperTrader)
+        tr.trade_lock = threading.RLock()
+        tr.closed_trades = []
+        tr.positions = []
+        tr.target_profit_amount = 40000.0
+        tr.target_margin_roi = 2.0
+        tr.max_daily_closed_trades = 50
+        tr.max_daily_loss = 15000.0
+        tr.max_positions = 8
+        tr.max_short_positions = 4
+        tr.max_long_positions = 3
+        tr.max_contract_positions = 1
+        tr.max_margin_utilization = 0.80
+        tr.total_capital = 2500000.0
+        tr.max_short_margin = 1600000.0
+        tr.max_long_margin = 400000.0
+        tr.lot_size = 65
+        tr.lots_per_trade = 3
+        tr.trade_qty = 195
+        tr.min_mscore = 1.2
+        tr.max_entry_dev_pct = 50.0
+        tr.min_surface_peers = 3
+        tr.max_strike_distance = 1500.0
+        tr.take_profit_pct = 28.0
+        tr.stop_loss_pct = 9.5
+        tr.no_eod_squareoff = True
+        tr.last_vol_update = _t.time()
+        tr.last_trade_entry_epoch = 0.0
+        tr.last_short_call_stop_epoch = 0.0
+        tr.last_short_put_stop_epoch = _t.time() - 300.0  # stopped 5m ago (< 900s)
+        tr.last_long_call_stop_epoch = 0.0
+        tr.last_long_put_stop_epoch = 0.0
+        tr.strike_cooldown = {}
+        tr.strike_loss_counts = {}
+        tr.trade_counter = 800
+        tr._persist_trade = lambda p: None
+        tr.log = lambda msg: None
+        tr.current_spot = spot
+        tr.session_open_spot = spot
+        tr.session_high_spot = spot + 20.0
+        tr.session_low_spot = spot - 20.0
+        tr.session_vwap = spot - 10.0
+        now_ep = _t.time()
+        tr.spot_history = deque([(now_ep - 900, spot - 10.0), (now_ep - 300, spot - 2.0), (now_ep, spot)], maxlen=600)
+        tr.implied_r = 0.065
+        tr.dividend_yield = 0.0125
+        tr.egarch_vol = 0.14
+        tr.atm_iv = 0.14
+        tr.tick_vol = 0.12
+        tr.regime = "NORMAL_VOL"
+
+        rows = []
+        for k in range(25400, 26500, 50):
+            cf = black_scholes_price(spot, float(k), ttm, 0.065, 0.14, "call", 0.0125)
+            pf = black_scholes_price(spot, float(k), ttm, 0.065, 0.14, "put", 0.0125)
+            p_px = round(pf * (1.12 if k == 25650 else 1.0), 2)
+            rows.append({
+                "strike": float(k),
+                "call": {"ltp": round(cf, 2), "bid": round(cf - 0.1, 2), "ask": round(cf + 0.1, 2), "iv": 0.14},
+                "put": {"ltp": p_px, "bid": round(p_px - 0.1, 2), "ask": round(p_px + 0.1, 2), "iv": 0.175 if k == 25650 else 0.14},
+            })
+        tr.scan_and_execute_trades(
+            [{"expiry_date": exp1, "implied_r": 0.065, "chain": rows}],
+            snapshot={"spot": spot, "implied_r": 0.065, "dividend_yield": 0.0125, "egarch_vol": 0.14, "atm_iv": 0.14, "tick_vol": 0.12, "drift_15m": 10.0, "drift_5m": 3.0, "vwap": spot - 10.0, "trend_regime": "CHOPPY_NEUTRAL", "macro_session_bias": "MACRO_BULLISH"},
+        )
+        self.assertEqual(len(tr.positions), 0)
+
+        # 4. Stale LTP below Fair vs Mid ABOVE Fair MUST NOT enter a BUY (fixes TRD-1152/TRD-1153)
+        exp2 = (datetime.now() + timedelta(days=13)).strftime("%d-%b-%Y")
+        ttm2 = calculate_ttm_years(exp2)
+        rows2_desync = []
+        for k in range(25400, 26700, 50):
+            cf = round(black_scholes_price(spot, float(k), ttm2, 0.065, 0.14, "call", 0.0125), 2)
+            pf = round(black_scholes_price(spot, float(k), ttm2, 0.065, 0.14, "put", 0.0125), 2)
+            if k == 25550:
+                # Stale LTP appears -5% cheap vs Fair, while live Bid/Ask book is +3% ABOVE Fair
+                rows2_desync.append({
+                    "strike": float(k),
+                    "call": {"ltp": cf, "bid": cf - 0.1, "ask": cf + 0.1, "iv": 0.14},
+                    "put": {"ltp": round(pf * 0.95, 2), "bid": round(pf * 1.028, 2), "ask": round(pf * 1.032, 2), "iv": 0.13},
+                })
+            else:
+                rows2_desync.append({
+                    "strike": float(k),
+                    "call": {"ltp": cf, "bid": cf - 0.1, "ask": cf + 0.1, "iv": 0.14},
+                    "put": {"ltp": pf, "bid": pf - 0.1, "ask": pf + 0.1, "iv": 0.14},
+                })
+        tr.scan_and_execute_trades(
+            [{"expiry_date": exp1, "implied_r": 0.065, "chain": rows}, {"expiry_date": exp2, "implied_r": 0.065, "chain": rows2_desync}],
+            snapshot={"spot": spot, "implied_r": 0.065, "dividend_yield": 0.0125, "egarch_vol": 0.14, "atm_iv": 0.14, "tick_vol": 0.12, "drift_15m": -10.0, "drift_5m": -3.0, "vwap": spot + 10.0, "trend_regime": "CHOPPY_NEUTRAL", "macro_session_bias": "MACRO_BEARISH"},
+        )
+        self.assertEqual(len(tr.positions), 0)
+
+        # 5. Peak +9.8% (below 11.5%) pulling back to +0.8% MUST stay OPEN (no premature cut); Peak +11.8% MUST trigger BREAKEVEN_DEFENSE_RATCHET
+        # Also verify stale LTP below live Bid (67.50 vs Bid 74.45) does NOT trigger a phantom 0s stop!
+        tr.positions = [
+            {
+                "trade_id": "TRD-801", "pair_id": None, "strategy": "RV Short Overvalued (PUT)",
+                "instrument": f"NIFTY 25700 PUT ({exp1})", "strike": 25700.0, "type": "put",
+                "expiry": exp1, "side": "SELL", "qty": 195, "entry_price": 80.0,
+                "current_price": 79.0, "target_price": 57.6, "stop_price": 87.6,
+                "catastrophic_stop": 89.6, "dynamic_tp_pct": 28.0, "dynamic_sl_pct": 9.5,
+                "max_net_return_pct": 9.8, "max_ret_pct": 10.2,
+                "stop_breach_count": 0, "spike_shield_active": False,
+                "entry_fair": 72.0, "entry_spot": spot, "entry_mscore": 1.35, "entry_dev_pct": 11.1,
+                "theoretical_edge": 1560.0, "entry_time": "10:00:00",
+                "entry_timestamp": datetime.now().isoformat(), "entry_epoch": _t.time() - 180.0,
+                "delta": -0.22, "theta": -10.0, "vega": 12.0,
+                "entry_friction": 35.0, "incurred_friction": 35.0, "friction_cost": 35.0,
+                "status": "OPEN",
+            },
+            {
+                "trade_id": "TRD-802", "pair_id": None, "strategy": "RV Long Undervalued (PUT)",
+                "instrument": f"NIFTY 25150 PUT ({exp2})", "strike": 25150.0, "type": "put",
+                "expiry": exp2, "side": "BUY", "qty": 195, "entry_price": 74.68,
+                "current_price": 74.68, "target_price": 100.8, "stop_price": 68.35,
+                "catastrophic_stop": 66.47, "dynamic_tp_pct": 35.0, "dynamic_sl_pct": 8.5,
+                "max_net_return_pct": 0.0, "max_ret_pct": 0.0,
+                "stop_breach_count": 0, "spike_shield_active": False,
+                "entry_fair": 78.0, "entry_spot": spot, "entry_mscore": -1.10, "entry_dev_pct": -4.2,
+                "theoretical_edge": 647.0, "entry_time": "10:01:00",
+                "entry_timestamp": datetime.now().isoformat(), "entry_epoch": _t.time() - 2.0,
+                "delta": -0.21, "theta": -4.0, "vega": 11.0,
+                "entry_friction": 35.0, "incurred_friction": 35.0, "friction_cost": 35.0,
+                "status": "OPEN",
+            },
+        ]
+        tr.update_open_positions(
+            [
+                {"expiry_date": exp1, "implied_r": 0.065, "spot_price": spot, "chain": [
+                    {"strike": 25700.0, "call": {"ltp": 320.0, "iv": 0.14}, "put": {"ltp": 78.9, "bid": 78.8, "ask": 79.0, "iv": 0.145}},
+                    {"strike": 25650.0, "call": {"ltp": 360.0, "iv": 0.14}, "put": {"ltp": 65.0, "iv": 0.145}},
+                    {"strike": 25750.0, "call": {"ltp": 280.0, "iv": 0.14}, "put": {"ltp": 94.0, "iv": 0.145}},
+                    {"strike": 25800.0, "call": {"ltp": 240.0, "iv": 0.14}, "put": {"ltp": 110.0, "iv": 0.145}},
+                ]},
+                {"expiry_date": exp2, "implied_r": 0.065, "spot_price": spot, "chain": [
+                    {"strike": 25150.0, "call": {"ltp": 820.0, "iv": 0.14}, "put": {"ltp": 67.50, "bid": 74.45, "ask": 74.90, "iv": 0.14}},
+                    {"strike": 25200.0, "call": {"ltp": 770.0, "iv": 0.14}, "put": {"ltp": 82.0, "iv": 0.14}},
+                    {"strike": 25250.0, "call": {"ltp": 725.0, "iv": 0.14}, "put": {"ltp": 90.0, "iv": 0.14}},
+                    {"strike": 25300.0, "call": {"ltp": 680.0, "iv": 0.14}, "put": {"ltp": 98.0, "iv": 0.14}},
+                ]},
+            ],
+            snapshot={"spot": spot, "implied_r": 0.065, "dividend_yield": 0.0125, "egarch_vol": 0.14},
+        )
+        # Both MUST stay OPEN (+9.8% has room to breathe; stale LTP 67.50 clamped to Bid 74.45)
+        self.assertEqual(len(tr.positions), 2)
+        self.assertEqual(len(tr.closed_trades), 0)
+
+        # Now raise TRD-801 peak to +11.8% and verify BREAKEVEN_DEFENSE_RATCHET triggers on pullback <= +4.0%
+        tr.positions[0]["max_net_return_pct"] = 11.8
+        tr.update_open_positions(
+            [{"expiry_date": exp1, "implied_r": 0.065, "spot_price": spot, "chain": [
+                {"strike": 25700.0, "call": {"ltp": 320.0, "iv": 0.14}, "put": {"ltp": 78.9, "bid": 78.8, "ask": 79.0, "iv": 0.145}},
+                {"strike": 25650.0, "call": {"ltp": 360.0, "iv": 0.14}, "put": {"ltp": 65.0, "iv": 0.145}},
+                {"strike": 25750.0, "call": {"ltp": 280.0, "iv": 0.14}, "put": {"ltp": 94.0, "iv": 0.145}},
+                {"strike": 25800.0, "call": {"ltp": 240.0, "iv": 0.14}, "put": {"ltp": 110.0, "iv": 0.145}},
+            ]}],
+            snapshot={"spot": spot, "implied_r": 0.065, "dividend_yield": 0.0125, "egarch_vol": 0.14},
+        )
+        self.assertEqual(len(tr.closed_trades), 1)
+        self.assertIn("BREAKEVEN_DEFENSE_RATCHET", tr.closed_trades[0]["exit_reason"])
+
+    def test_non_front_pure_local_wls_unlocks_buy_on_low_fused_vol_and_rally(self):
+        """
+        Verify two BUY fixes discovered during 2026-12-11 audit:
+        1. Non-front expiries (is_front_expiry=False) use pure LOO local WLS smile vol
+           so low short-horizon fused_vol does not pull fair prices below smile discounts.
+        2. On >=65pt rally days from Open, calibrated non-front BUY options (delta >= 0.22,
+           m_score <= -0.70, dev <= -2.5%) are not blocked by the front-expiry -1.20 M-score floor.
+        """
+        import threading
+        import time as _t
+        from collections import deque
+        from datetime import datetime, timedelta
+        from backend.services.pricing_service import black_scholes_price, calculate_ttm_years
+        from scripts.live_paper_trader import (
+            LiveQuantPaperTrader,
+            estimate_leave_one_out_surface_volatility,
+        )
+
+        spot = 25950.0
+        fused_vol = 0.110
+        smile_iv = 0.135
+        exp1 = (datetime.now() + timedelta(days=4)).strftime("%d-%b-%Y")
+        exp2 = (datetime.now() + timedelta(days=11)).strftime("%d-%b-%Y")
+        ttm1 = calculate_ttm_years(exp1)
+        ttm2 = calculate_ttm_years(exp2)
+
+        def _make_chain(ttm: float, base_iv: float, cheap_call_k: float | None = None) -> list[dict]:
+            rows = []
+            for k in range(25400, 26700, 50):
+                cf = black_scholes_price(spot, float(k), ttm, 0.065, base_iv, "call", 0.0125)
+                pf = black_scholes_price(spot, float(k), ttm, 0.065, base_iv, "put", 0.0125)
+                is_cheap = (cheap_call_k is not None and k == cheap_call_k)
+                c_ltp = round(cf * (0.968 if is_cheap else 1.0), 2)
+                c_iv = 0.129 if is_cheap else base_iv
+                rows.append({
+                    "strike": float(k),
+                    "call": {"ltp": c_ltp, "bid": round(c_ltp - 0.1, 2), "ask": round(c_ltp + 0.1, 2), "iv": c_iv},
+                    "put": {"ltp": round(pf, 2), "bid": round(pf - 0.1, 2), "ask": round(pf + 0.1, 2), "iv": base_iv},
+                })
+            return rows
+
+        chain1 = _make_chain(ttm1, smile_iv, cheap_call_k=None)
+        chain2 = _make_chain(ttm2, smile_iv, cheap_call_k=26400.0)
+
+        # Front expiry preserves 0.85 * local + 0.15 * structural_baseline; non-front uses pure local WLS
+        front_surf, peers_f = estimate_leave_one_out_surface_volatility(
+            chain2, "call", 26400.0, spot, fused_vol, is_front_expiry=True
+        )
+        nonfront_surf, peers_nf = estimate_leave_one_out_surface_volatility(
+            chain2, "call", 26400.0, spot, fused_vol, is_front_expiry=False
+        )
+        self.assertGreaterEqual(peers_f, 4)
+        self.assertEqual(peers_f, peers_nf)
+        self.assertAlmostEqual(nonfront_surf, smile_iv, places=4)
+        self.assertLess(front_surf, nonfront_surf - 0.002)
+
+        tr = LiveQuantPaperTrader.__new__(LiveQuantPaperTrader)
+        tr.trade_lock = threading.RLock()
+        tr.closed_trades = []
+        tr.positions = []
+        tr.target_profit_amount = 40000.0
+        tr.target_margin_roi = 2.0
+        tr.max_daily_closed_trades = 50
+        tr.max_daily_loss = 15000.0
+        tr.max_positions = 8
+        tr.max_short_positions = 4
+        tr.max_long_positions = 3
+        tr.max_contract_positions = 1
+        tr.max_margin_utilization = 0.80
+        tr.total_capital = 2500000.0
+        tr.max_short_margin = 1600000.0
+        tr.max_long_margin = 400000.0
+        tr.lot_size = 65
+        tr.lots_per_trade = 3
+        tr.trade_qty = 195
+        tr.min_mscore = 1.2
+        tr.max_entry_dev_pct = 50.0
+        tr.min_surface_peers = 3
+        tr.max_strike_distance = 1500.0
+        tr.take_profit_pct = 28.0
+        tr.stop_loss_pct = 9.5
+        tr.no_eod_squareoff = True
+        tr.last_vol_update = _t.time()
+        tr.last_trade_entry_epoch = 0.0
+        tr.last_short_call_stop_epoch = 0.0
+        tr.last_short_put_stop_epoch = 0.0
+        tr.last_long_call_stop_epoch = 0.0
+        tr.last_long_put_stop_epoch = 0.0
+        tr.strike_cooldown = {}
+        tr.strike_loss_counts = {}
+        tr.trade_counter = 900
+        tr._persist_trade = lambda p: None
+        tr.log = lambda msg: None
+        tr.current_spot = spot
+        tr.session_open_spot = spot - 100.0  # Strong +100pt trend rally (>= 65pt guard threshold)
+        tr.session_high_spot = spot + 10.0
+        tr.session_low_spot = spot - 110.0
+        tr.session_vwap = spot - 25.0
+        now_ep = _t.time()
+        tr.spot_history = deque([(now_ep - 900, spot - 20.0), (now_ep - 300, spot - 6.0), (now_ep, spot)], maxlen=600)
+        tr.implied_r = 0.065
+        tr.dividend_yield = 0.0125
+        tr.egarch_vol = fused_vol
+        tr.atm_iv = smile_iv
+        tr.tick_vol = 0.093
+        tr.regime = "NORMAL_VOL"
+
+        tr.scan_and_execute_trades(
+            [
+                {"expiry_date": exp1, "implied_r": 0.065, "chain": chain1},
+                {"expiry_date": exp2, "implied_r": 0.065, "chain": chain2},
+            ],
+            snapshot={
+                "spot": spot, "implied_r": 0.065, "dividend_yield": 0.0125,
+                "egarch_vol": fused_vol, "atm_iv": smile_iv, "tick_vol": 0.093,
+                "drift_15m": 18.0, "drift_5m": 6.0, "vwap": spot - 25.0,
+                "trend_regime": "CHOPPY_NEUTRAL", "macro_session_bias": "MACRO_BULLISH",
+            },
+        )
+        buy_positions = [p for p in tr.positions if p["side"] == "BUY"]
+        self.assertEqual(len(buy_positions), 1)
+        self.assertEqual(buy_positions[0]["strike"], 26400.0)
+        self.assertEqual(buy_positions[0]["expiry"], exp2)
+
 
 if __name__ == "__main__":
     unittest.main()

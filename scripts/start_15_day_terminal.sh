@@ -28,14 +28,14 @@ TRADER_ARGS=(
   --min-mscore 1.2
   --tp 28
   --sl 9.5
-  --interval 2
+  --interval 0.25
   --duration-hours 6
   --multi-expiry
   --lots-per-trade 3
   --max-closed-trades 50
   --target-margin-roi 2.00
   --max-daily-loss 15000
-  --allow-stale
+  --feed-source mofsl
 )
 
 if command -v caffeinate >/dev/null 2>&1; then

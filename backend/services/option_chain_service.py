@@ -11,6 +11,7 @@ import logging
 import sqlite3
 import datetime as dt
 from functools import lru_cache
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from pathlib import Path
 import dateutil.parser
@@ -53,6 +54,7 @@ _CHAIN_CACHE: dict[str, tuple[dict, dt.datetime]] = {}
 _CACHE_TTL_SECONDS = int(os.getenv("CHAIN_CACHE_TTL", "5"))
 _SPOT_CACHE: dict[str, tuple[float, dt.datetime]] = {}
 _SPOT_CACHE_TTL_SECONDS = int(os.getenv("SPOT_CACHE_TTL", "15"))
+_MULTI_EXPIRY_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="OptChainPool")
 
 
 def _parse_float(value: Any) -> float | None:
@@ -260,12 +262,36 @@ def _load_chain_from_db(symbol: str = "NIFTY", expiry: str | None = None) -> dic
         return None
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=16384)
 def _cached_iv_lookup(
     spot_q: float, strike: float, ttm_q: float, r_q: float, ltp_q: float, option_type: str
 ) -> float | None:
     """Memoize brentq implied-vol solves for unchanged spot/ltp ticks."""
     return calculate_implied_volatility(S=spot_q, K=strike, T=ttm_q, r=r_q, market_price=ltp_q, option_type=option_type)
+
+
+@lru_cache(maxsize=16384)
+def _cached_enriched_leg(
+    spot_q: float, strike: float, ttm_q: float, r_q: float, ltp_q: float, pub_iv_q: float, option_type: str
+) -> tuple[float, float, float, float, float, str, float | None, float | None, float | None, float | None]:
+    """Memoize full per-leg BSM fair, IV, M-Score, and Greeks across unchanged ticks."""
+    recomp_iv = _cached_iv_lookup(spot_q, strike, ttm_q, r_q, ltp_q, option_type) if ltp_q > 0 else None
+    leg_iv = recomp_iv if recomputed_ok(recomp_iv) else pub_iv_q
+    model_vol = 0.135
+    fair = black_scholes_price(spot_q, strike, ttm_q, r_q, model_vol, option_type)
+    dev_pct = round(((ltp_q - fair) / max(0.5, fair)) * 100.0, 2) if ltp_q > 0 else 0.0
+    vrp = round((leg_iv - model_vol) * 100.0, 2)
+    mscore = round(0.50 * (dev_pct / 5.0) + 0.30 * (vrp / 2.0) + 0.10, 2)
+    sig = "overpriced" if mscore >= 1.2 else ("underpriced" if mscore <= -1.2 else "fair")
+    greeks = calculate_greeks(spot_q, strike, ttm_q, r_q, max(0.01, leg_iv), option_type)
+    return (
+        leg_iv, round(fair, 2), dev_pct, vrp, mscore, sig,
+        greeks.get("delta"), greeks.get("gamma"), greeks.get("theta"), greeks.get("vega"),
+    )
+
+
+def recomputed_ok(val: float | None) -> bool:
+    return val is not None and 0.05 <= val <= 1.50
 
 
 def _format_expiry_for_nse(exp: str | None) -> str | None:
@@ -331,18 +357,40 @@ def build_enriched_chain_response(
             ke_rt = spot * df_q - (c_mid - p_mid)
             if ke_rt > 0:
                 r_cand = -math.log(ke_rt / st_p) / ttm
-                if -0.12 <= r_cand <= 0.18:
+                # Short-DTE weekly NIFTY futures carry frequently implies 18%-30% annualized r;
+                # do not discard valid parity samples at 0.18 and snap back to 0.065 (which injects fake CE/PE IV skew).
+                if -0.25 <= r_cand <= 0.60:
                     parity_samples.append(r_cand)
         if parity_samples:
             med_r = float(statistics.median(parity_samples))
-            r = round(max(-0.08, min(0.15, med_r)), 4)
+            r = round(max(-0.12, min(0.35, med_r)), 4)
 
-    strikes_dict: dict[float, dict[str, Any]] = {}
+    parsed_rows: list[tuple[float, dict[str, Any]]] = []
     for row in raw_rows:
         st = _parse_float(row.get("strike"))
-        if st is None:
-            continue
+        if st is not None:
+            parsed_rows.append((st, row))
+    if not parsed_rows:
+        return None
+    parsed_rows.sort(key=lambda pair: pair[0])
+    sorted_strikes = [pair[0] for pair in parsed_rows]
+    atm_st = min(sorted_strikes, key=lambda k: abs(k - spot))
 
+    if depth > 0:
+        atm_idx = sorted_strikes.index(atm_st)
+        lo_idx = max(0, atm_idx - depth)
+        hi_idx = min(len(parsed_rows), atm_idx + depth + 1)
+        window_rows = parsed_rows[lo_idx:hi_idx]
+    else:
+        window_rows = parsed_rows
+
+    spot_q = round(spot)
+    ttm_q = round(ttm, 6)
+    r_q = round(r, 4)
+    chain_list: list[dict[str, Any]] = []
+    has_oi = False
+
+    for st, row in window_rows:
         c_ltp = _parse_float(row.get("c_ltp")) or 0.0
         c_published_iv = _parse_float(row.get("c_pub_iv")) or 0.15
         c_oi = _parse_int(row.get("c_oi")) if row.get("c_oi") is not None else None
@@ -365,49 +413,29 @@ def build_enriched_chain_response(
         p_low = _parse_float(row.get("p_low"))
         p_close = _parse_float(row.get("p_close"))
 
-        spot_q = round(spot, 1)
-        ttm_q = round(ttm, 6)
-        r_q = round(r, 4)
-        c_recomputed_iv = _cached_iv_lookup(
-            spot_q, st, ttm_q, r_q, round(c_ltp, 2), "call"
-        ) if c_ltp > 0 else None
-        p_recomputed_iv = _cached_iv_lookup(
-            spot_q, st, ttm_q, r_q, round(p_ltp, 2), "put"
-        ) if p_ltp > 0 else None
-        c_iv = c_recomputed_iv if c_recomputed_iv is not None and 0.05 <= c_recomputed_iv <= 1.50 else c_published_iv
-        p_iv = p_recomputed_iv if p_recomputed_iv is not None and 0.05 <= p_recomputed_iv <= 1.50 else p_published_iv
+        if c_oi is not None or p_oi is not None:
+            has_oi = True
 
-        model_vol = 0.135
-        c_fair = black_scholes_price(spot, st, ttm, r, max(0.01, model_vol), "call")
-        p_fair = black_scholes_price(spot, st, ttm, r, max(0.01, model_vol), "put")
+        c_iv, c_fair, c_dev_pct, c_vrp, c_mscore, c_sig, c_delta, c_gamma, c_theta, c_vega = _cached_enriched_leg(
+            spot_q, st, ttm_q, r_q, round(c_ltp, 2), round(c_published_iv, 4), "call"
+        )
+        p_iv, p_fair, p_dev_pct, p_vrp, p_mscore, p_sig, p_delta, p_gamma, p_theta, p_vega = _cached_enriched_leg(
+            spot_q, st, ttm_q, r_q, round(p_ltp, 2), round(p_published_iv, 4), "put"
+        )
 
-        c_dev_pct = round(((c_ltp - c_fair) / max(0.5, c_fair)) * 100.0, 2) if c_ltp > 0 else 0.0
-        p_dev_pct = round(((p_ltp - p_fair) / max(0.5, p_fair)) * 100.0, 2) if p_ltp > 0 else 0.0
-        c_vrp = round((c_iv - model_vol) * 100.0, 2)
-        p_vrp = round((p_iv - model_vol) * 100.0, 2)
-
-        c_mscore = round(0.50 * (c_dev_pct / 5.0) + 0.30 * (c_vrp / 2.0) + 0.10, 2)
-        p_mscore = round(0.50 * (p_dev_pct / 5.0) + 0.30 * (p_vrp / 2.0) + 0.10, 2)
-
-        c_sig = "overpriced" if c_mscore >= 1.2 else ("underpriced" if c_mscore <= -1.2 else "fair")
-        p_sig = "overpriced" if p_mscore >= 1.2 else ("underpriced" if p_mscore <= -1.2 else "fair")
-
-        c_greeks = calculate_greeks(spot, st, ttm, r, max(0.01, c_iv), "call")
-        p_greeks = calculate_greeks(spot, st, ttm, r, max(0.01, p_iv), "put")
-
-        strikes_dict[st] = {
+        chain_list.append({
             "strike": st,
             "call": {
                 "ltp": c_ltp,
-                "fairPrice": round(c_fair, 2),
-                "fair_price": round(c_fair, 2),
+                "fairPrice": c_fair,
+                "fair_price": c_fair,
                 "mispricingPct": c_dev_pct,
                 "mispricing_pct": c_dev_pct,
                 "mScore": c_mscore,
                 "m_score": c_mscore,
                 "signal": c_sig,
-                "modelVol": round(model_vol * 100.0, 2),
-                "model_vol": round(model_vol * 100.0, 2),
+                "modelVol": 13.5,
+                "model_vol": 13.5,
                 "vrp": c_vrp,
                 "iv": c_iv,
                 "published_iv": c_published_iv,
@@ -419,22 +447,22 @@ def build_enriched_chain_response(
                 "high": c_high,
                 "low": c_low,
                 "close": c_close,
-                "delta": c_greeks.get("delta"),
-                "gamma": c_greeks.get("gamma"),
-                "theta": c_greeks.get("theta"),
-                "vega": c_greeks.get("vega"),
+                "delta": c_delta,
+                "gamma": c_gamma,
+                "theta": c_theta,
+                "vega": c_vega,
             },
             "put": {
                 "ltp": p_ltp,
-                "fairPrice": round(p_fair, 2),
-                "fair_price": round(p_fair, 2),
+                "fairPrice": p_fair,
+                "fair_price": p_fair,
                 "mispricingPct": p_dev_pct,
                 "mispricing_pct": p_dev_pct,
                 "mScore": p_mscore,
                 "m_score": p_mscore,
                 "signal": p_sig,
-                "modelVol": round(model_vol * 100.0, 2),
-                "model_vol": round(model_vol * 100.0, 2),
+                "modelVol": 13.5,
+                "model_vol": 13.5,
                 "vrp": p_vrp,
                 "iv": p_iv,
                 "published_iv": p_published_iv,
@@ -446,29 +474,12 @@ def build_enriched_chain_response(
                 "high": p_high,
                 "low": p_low,
                 "close": p_close,
-                "delta": p_greeks.get("delta"),
-                "gamma": p_greeks.get("gamma"),
-                "theta": p_greeks.get("theta"),
-                "vega": p_greeks.get("vega"),
+                "delta": p_delta,
+                "gamma": p_gamma,
+                "theta": p_theta,
+                "vega": p_vega,
             },
-        }
-
-    sorted_strikes = sorted(strikes_dict.keys())
-    if not sorted_strikes:
-        return None
-    atm_st = min(sorted_strikes, key=lambda k: abs(k - spot))
-
-    if depth > 0:
-        atm_idx = sorted_strikes.index(atm_st)
-        allowed = set(sorted_strikes[max(0, atm_idx - depth): min(len(sorted_strikes), atm_idx + depth + 1)])
-        chain_list = [strikes_dict[k] for k in sorted_strikes if k in allowed]
-    else:
-        chain_list = [strikes_dict[k] for k in sorted_strikes]
-
-    has_oi = any(
-        (item.get("call", {}).get("oi") is not None) or (item.get("put", {}).get("oi") is not None)
-        for item in chain_list
-    )
+        })
 
     return {
         "spot_price": spot,
@@ -563,8 +574,6 @@ def get_multi_expiry_chains(
     if not remaining_expiries:
         return [front_chain]
 
-    from concurrent.futures import ThreadPoolExecutor
-
     secondary_ttl = float(os.getenv("SECONDARY_EXPIRY_CACHE_TTL", "20"))
     try:
         from backend.services.mofsl_data_service import get_mofsl_adapter
@@ -590,8 +599,7 @@ def get_multi_expiry_chains(
             return None
 
     results = [front_chain]
-    with ThreadPoolExecutor(max_workers=len(remaining_expiries)) as executor:
-        sub_chains = list(executor.map(_fetch_sub, remaining_expiries))
+    sub_chains = list(_MULTI_EXPIRY_POOL.map(_fetch_sub, remaining_expiries))
 
     for sc in sub_chains:
         if sc and sc.get("chain"):

@@ -314,6 +314,9 @@ class MofslDataAdapter:
         self._ws_feed_url: str = _strip_quotes(
             os.getenv("MOFSL_WS_FEED_URL", MOFSL_UAT_WS_FEED_URL if self.env_name == "UAT" else MOFSL_PROD_WS_FEED_URL)
         )
+        self._rest_backfill_last: dict[str, float] = {}
+        self._rest_backfill_running: bool = False
+        self._spot_refresh_running: bool = False
         self._trace_quotes: bool = os.getenv("MOFSL_TRACE_QUOTES", "0") == "1"
         self._token_expires_at: dt.datetime | None = None
 
@@ -788,14 +791,60 @@ class MofslDataAdapter:
                 return True
         return False
 
+    def _trigger_async_spot_refresh(self, symbol: str = "NIFTY") -> None:
+        if self._spot_refresh_running:
+            return
+        self._spot_refresh_running = True
+
+        def _bg() -> None:
+            try:
+                self.get_spot_price(symbol=symbol, bypass_cache=True)
+            except Exception:
+                pass
+            finally:
+                self._spot_refresh_running = False
+
+        threading.Thread(target=_bg, name="MofslSpotBg", daemon=True).start()
+
+    def _enqueue_missing_rest_tokens(self, tokens: list[str]) -> None:
+        if not tokens or self._rest_backfill_running:
+            return
+        now_ep = time.time()
+        due = [tok for tok in tokens if (now_ep - self._rest_backfill_last.get(tok, 0.0)) >= 15.0][:8]
+        if not due:
+            return
+        for tok in due:
+            self._rest_backfill_last[tok] = now_ep
+        self._rest_backfill_running = True
+
+        def _bg() -> None:
+            try:
+                with ThreadPoolExecutor(max_workers=self._rest_workers, thread_name_prefix="MofslBackfill") as pool:
+                    futs = [pool.submit(self._fetch_token_quote, tok, True) for tok in due]
+                    for fut in futs:
+                        try:
+                            fut.result(timeout=self._rest_timeout_sec + 1.0)
+                        except Exception:
+                            pass
+            finally:
+                self._rest_backfill_running = False
+
+        threading.Thread(target=_bg, name="MofslQuoteBackfill", daemon=True).start()
+
     def get_spot_price(self, symbol: str = "NIFTY", bypass_cache: bool = False) -> float:
         """Fetch live NIFTY 50 spot via `POST /rest/report/v3/getindexltpdata`."""
         now_ep = time.time()
         if not bypass_cache:
-            spot_max_age = 3.0 if self._ws_connected else self._ws_spot_max_age_sec
             with self._ws_lock:
-                if self._ws_spot and (now_ep - self._ws_spot[1]) <= spot_max_age:
-                    return self._ws_spot[0]
+                ws_spot = self._ws_spot
+            if ws_spot and ws_spot[0] > 0:
+                age = now_ep - ws_spot[1]
+                if self._ws_connected:
+                    if age > 3.0:
+                        self._trigger_async_spot_refresh(symbol)
+                    return ws_spot[0]
+                if age <= self._ws_spot_max_age_sec:
+                    return ws_spot[0]
 
         if not self.ensure_authenticated():
             raise RuntimeError("Motilal Oswal adapter is not authenticated.")
@@ -1314,16 +1363,20 @@ class MofslDataAdapter:
 
         if missing_tasks:
             missing_tasks.sort(key=lambda item: abs(item[0] - spot))
-            rest_tasks = missing_tasks[:8] if self._ws_connected else missing_tasks
-            with ThreadPoolExecutor(max_workers=self._rest_workers) as pool:
-                futures = [(k, ot, pool.submit(self._fetch_token_quote, tok)) for k, ot, tok in rest_tasks]
-                for k, ot, fut in futures:
-                    try:
-                        q_res = fut.result(timeout=self._rest_timeout_sec * self._rest_retries + 2.0)
-                        if q_res and q_res.get("ltp", 0.0) > 0:
-                            quotes_by_key[(k, ot)] = q_res
-                    except Exception:
-                        pass
+            if self._ws_connected and len(quotes_by_key) >= 10:
+                # Non-blocking async backfill keeps live WebSocket hot path at 0ms REST latency
+                self._enqueue_missing_rest_tokens([tok for _, _, tok in missing_tasks])
+            else:
+                rest_tasks = missing_tasks[:8] if self._ws_connected else missing_tasks
+                with ThreadPoolExecutor(max_workers=self._rest_workers) as pool:
+                    futures = [(k, ot, pool.submit(self._fetch_token_quote, tok)) for k, ot, tok in rest_tasks]
+                    for k, ot, fut in futures:
+                        try:
+                            q_res = fut.result(timeout=self._rest_timeout_sec * self._rest_retries + 2.0)
+                            if q_res and q_res.get("ltp", 0.0) > 0:
+                                quotes_by_key[(k, ot)] = q_res
+                        except Exception:
+                            pass
 
         if not quotes_by_key:
             logger.warning("MOFSL returned zero live option quotes for NIFTY.")
