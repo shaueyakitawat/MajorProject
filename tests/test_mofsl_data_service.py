@@ -345,6 +345,27 @@ class TestMofslDataAdapter(unittest.TestCase):
         self.assertEqual(q["close"], 52.25)
         self.assertEqual(q["oi"], 18100000)
 
+    def test_dns_fallback_recovers_from_system_gaierror(self):
+        """Ensure macOS negative DNS cache gaierror on ws1feed falls back cleanly to UDP A-record lookup."""
+        import socket
+        from unittest.mock import patch
+        import backend.services.mofsl_data_service as mds
+
+        real_orig = mds._ORIG_GETADDRINFO
+
+        def _flaky_orig(host, port, family=0, type=0, proto=0, flags=0):
+            if host == "ws1feed.motilaloswal.com":
+                raise socket.gaierror(8, "nodename nor servname provided, or not known")
+            return real_orig(host, port, family, type, proto, flags)
+
+        with patch.object(mds, "_ORIG_GETADDRINFO", side_effect=_flaky_orig), patch.object(
+            mds, "_resolve_ipv4_dns_fallback", return_value="115.112.200.44"
+        ) as mock_fb:
+            res = socket.getaddrinfo("ws1feed.motilaloswal.com", 443)
+            self.assertTrue(len(res) >= 1)
+            self.assertEqual(res[0][4][0], "115.112.200.44")
+            mock_fb.assert_called_once_with("ws1feed.motilaloswal.com")
+
 
 if __name__ == "__main__":
     unittest.main()

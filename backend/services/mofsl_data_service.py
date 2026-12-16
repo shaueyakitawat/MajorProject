@@ -56,16 +56,96 @@ _ORIG_GETADDRINFO = socket.getaddrinfo
 _IPV4_FORCED = False
 _PUBLIC_IP_CACHE: str | None = None
 _PUBLIC_IP_LOCK = threading.Lock()
+_DNS_FALLBACK_CACHE: dict[str, tuple[float, str]] = {}
+_DNS_FALLBACK_LOCK = threading.Lock()
+
+
+def _skip_dns_name(buf: bytes, offset: int) -> int:
+    """Advance offset past a compressed or uncompressed wire-format DNS name."""
+    while offset < len(buf):
+        ln = buf[offset]
+        if ln == 0:
+            return offset + 1
+        if (ln & 0xC0) == 0xC0:
+            return offset + 2
+        offset += 1 + ln
+    return len(buf)
+
+
+def _resolve_ipv4_dns_fallback(hostname: str, servers: tuple[str, ...] = ("8.8.8.8", "1.1.1.1"), timeout: float = 1.5) -> str | None:
+    """Resolve an FQDN A record over UDP:53 if macOS mDNSResponder negatively caches a valid host."""
+    host = (hostname or "").strip().rstrip(".")
+    if not host or host == "localhost" or "." not in host:
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+
+    now = time.monotonic()
+    with _DNS_FALLBACK_LOCK:
+        cached = _DNS_FALLBACK_CACHE.get(host)
+        if cached and (now - cached[0]) < 60.0:
+            return cached[1]
+
+    try:
+        qname = b"".join(bytes([len(lbl)]) + lbl.encode("ascii") for lbl in host.split(".") if lbl) + b"\x00"
+    except UnicodeEncodeError:
+        return None
+
+    txid = int.from_bytes(os.urandom(2), "big")
+    pkt = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + qname + struct.pack("!HH", 1, 1)
+
+    for srv in servers:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        try:
+            sock.sendto(pkt, (srv, 53))
+            resp, _ = sock.recvfrom(512)
+            if len(resp) < 12 or struct.unpack("!H", resp[:2])[0] != txid:
+                continue
+            qdcount, ancount = struct.unpack("!HH", resp[4:8])
+            pos = 12
+            for _ in range(qdcount):
+                pos = _skip_dns_name(resp, pos) + 4
+            for _ in range(ancount):
+                pos = _skip_dns_name(resp, pos)
+                if pos + 10 > len(resp):
+                    break
+                rtype, rclass, _ttl, rdlen = struct.unpack("!HHIH", resp[pos : pos + 10])
+                pos += 10
+                if rtype == 1 and rclass == 1 and rdlen == 4 and pos + 4 <= len(resp):
+                    resolved_ip = socket.inet_ntoa(resp[pos : pos + 4])
+                    with _DNS_FALLBACK_LOCK:
+                        _DNS_FALLBACK_CACHE[host] = (now, resolved_ip)
+                    return resolved_ip
+                pos += rdlen
+        except Exception:
+            continue
+        finally:
+            sock.close()
+    return None
 
 
 def force_ipv4_globally() -> None:
-    """Force AF_INET (IPv4) on socket.getaddrinfo globally to avoid MO2033 (IPv6 not supported)."""
+    """Force AF_INET (IPv4) on socket.getaddrinfo globally to avoid MO2033, with DNS A-record fallback."""
     global _IPV4_FORCED
     if _IPV4_FORCED:
         return
 
     def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-        return _ORIG_GETADDRINFO(host, port, socket.AF_INET, type, proto, flags)
+        try:
+            return _ORIG_GETADDRINFO(host, port, socket.AF_INET, type, proto, flags)
+        except socket.gaierror:
+            if isinstance(host, (bytes, bytearray)):
+                host_str = host.decode("ascii", errors="ignore")
+            else:
+                host_str = str(host or "")
+            fallback_ip = _resolve_ipv4_dns_fallback(host_str)
+            if fallback_ip and fallback_ip != host_str:
+                return _ORIG_GETADDRINFO(fallback_ip, port, socket.AF_INET, type, proto, flags)
+            raise
 
     socket.getaddrinfo = _ipv4_getaddrinfo  # type: ignore[assignment]
     _IPV4_FORCED = True
